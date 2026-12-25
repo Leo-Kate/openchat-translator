@@ -20,14 +20,19 @@ const DEFAULTS = {
   showOriginal: true,
   translationColor: "#2563eb",
   fontSize: 13,
+  translationGuidance: "",
+  useChatContext: false,
+  watchTerms: false,
+  allowFallback: true,
   apiSettings: DEFAULT_API_SETTINGS,
 };
 
 const LANGUAGES = [
-  ["auto", "自动检测"],
-  ["zh-CN", "中文"], ["en", "英语"], ["es", "西班牙语"], ["fr", "法语"],
-  ["de", "德语"], ["it", "意大利语"], ["pt", "葡萄牙语"], ["ja", "日语"],
-  ["ko", "韩语"], ["ar", "阿拉伯语"], ["ru", "俄语"], ["id", "印度尼西亚语"],
+  ["zh-CN", "中文"], ["en", "英语"], ["en-US", "英语（美国）"], ["en-GB", "英语（英国）"],
+  ["es", "西班牙语"], ["es-ES", "西班牙语（西班牙）"], ["es-MX", "西班牙语（墨西哥）"], ["es-419", "西班牙语（拉美）"],
+  ["pt", "葡萄牙语"], ["pt-BR", "葡萄牙语（巴西）"], ["pt-PT", "葡萄牙语（葡萄牙）"],
+  ["fr", "法语"], ["de", "德语"], ["it", "意大利语"], ["ja", "日语"], ["ko", "韩语"],
+  ["ar", "阿拉伯语"], ["ru", "俄语"], ["id", "印度尼西亚语"],
 ];
 
 const PROVIDER_META = {
@@ -53,19 +58,28 @@ const KNOWN_ORIGINS = new Set([
 ]);
 
 const $ = (id) => document.getElementById(id);
-const fields = ["enabled", "engine", "sourceLang", "targetLang", "autoDetectIncoming", "autoTranslate", "translateOutgoing", "sendAfterTranslate", "showOriginal", "translationColor", "fontSize"];
+const AI_ENGINES = new Set(["relay", "openai", "anthropic", "gemini", "doubao", "qwen"]);
+const MAX_GUIDANCE_LENGTH = 800;
+const fields = ["enabled", "engine", "sourceLang", "targetLang", "autoDetectIncoming", "autoTranslate", "translateOutgoing", "sendAfterTranslate", "showOriginal", "translationColor", "fontSize", "translationGuidance", "useChatContext", "watchTerms", "allowFallback"];
 let currentSettings = { ...DEFAULTS, apiSettings: DEFAULT_API_SETTINGS };
+let renderedProvider;
+let statusTimer;
 
 function mergeApiSettings(stored = {}) {
   return Object.fromEntries(Object.entries(DEFAULT_API_SETTINGS).map(([provider, defaults]) => [
     provider,
-    { ...defaults, ...(stored[provider] || {}) },
+    {
+      ...defaults,
+      ...stored[provider],
+      ...(stored[provider]?.baseURL && !stored[provider]?.baseUrl ? { baseUrl: stored[provider].baseURL } : {}),
+    },
   ]));
 }
 
 function mergeSettings(stored = {}) {
   const settings = { ...DEFAULTS, ...stored, apiSettings: mergeApiSettings(stored.apiSettings) };
   if (settings.sourceLang === "auto") settings.sourceLang = "zh-CN";
+  settings.translationGuidance = String(settings.translationGuidance ?? "").slice(0, MAX_GUIDANCE_LENGTH);
   return settings;
 }
 
@@ -76,11 +90,12 @@ function send(message) {
   }));
 }
 
-function showStatus(message, error = false) {
+function showStatus(message, error = false, keep = false) {
   const element = $("status");
   element.textContent = message;
   element.className = `status show${error ? " error" : ""}`;
-  setTimeout(() => element.classList.remove("show"), 3200);
+  clearTimeout(statusTimer);
+  if (!keep) statusTimer = setTimeout(() => element.classList.remove("show"), 3200);
 }
 
 function addConfigField(container, labelText, key, type, value) {
@@ -98,6 +113,10 @@ function addConfigField(container, labelText, key, type, value) {
 
 function renderProviderConfig(apiSettings) {
   const provider = $("engine").value;
+  renderedProvider = provider;
+  const supportsAiQuality = AI_ENGINES.has(provider);
+  $("aiQualityFields").hidden = !supportsAiQuality;
+  $("aiQualityUnavailable").hidden = supportsAiQuality;
   const container = $("providerConfig");
   container.replaceChildren();
   const meta = PROVIDER_META[provider] || PROVIDER_META.google;
@@ -111,12 +130,13 @@ function renderProviderConfig(apiSettings) {
 
 function collectApiSettings() {
   const apiSettings = mergeApiSettings(currentSettings.apiSettings);
-  const provider = $("engine").value;
-  const config = { ...(apiSettings[provider] || {}) };
+  const config = apiSettings[renderedProvider];
+  if (!config) return apiSettings;
   $("providerConfig").querySelectorAll("[data-config-field]").forEach((input) => {
-    config[input.dataset.configField] = input.value.trim();
+    const key = input.dataset.configField;
+    config[key] = input.value.trim();
+    if (key === "baseUrl") delete config.baseURL;
   });
-  apiSettings[provider] = config;
   return apiSettings;
 }
 
@@ -141,6 +161,7 @@ function readForm() {
   const form = {};
   for (const id of fields) form[id] = $(id).type === "checkbox" ? $(id).checked : $(id).value;
   form.fontSize = Number(form.fontSize);
+  form.translationGuidance = form.translationGuidance.trim().slice(0, MAX_GUIDANCE_LENGTH);
   form.apiSettings = collectApiSettings();
   return form;
 }
@@ -156,7 +177,6 @@ async function save() {
     const settings = readForm();
     await ensureEndpointPermission(settings.engine, settings.apiSettings);
     await chrome.storage.local.set({ openchatSettings: settings });
-    currentSettings = mergeSettings(settings);
     await sendSettingsToTab();
     showStatus("设置已保存");
   } catch (error) {
@@ -167,17 +187,18 @@ async function save() {
 async function testProvider() {
   const button = $("testProvider");
   button.disabled = true;
-  showStatus("正在测试当前翻译引擎");
+  showStatus("正在试译示例…", false, true);
   try {
     const draft = readForm();
     await ensureEndpointPermission(draft.engine, draft.apiSettings);
     const result = await send({
       type: "testProvider",
       provider: draft.engine,
-      apiSettings: draft.apiSettings,
+      apiSettings: { [draft.engine]: draft.apiSettings[draft.engine] },
+      sample: { target: draft.targetLang, watchTerms: draft.watchTerms, translationGuidance: draft.translationGuidance },
     });
     if (!result.ok) throw new Error(result.error || "引擎测试失败");
-    showStatus(`测试成功：${result.translated}`);
+    showStatus(`示例：${result.original}\n译文：${result.translated}`, false, true);
   } catch (error) {
     showStatus(error.message || "引擎测试失败", true);
   } finally {
@@ -186,8 +207,9 @@ async function testProvider() {
 }
 
 function populateLanguages() {
-  $("sourceLang").replaceChildren(...LANGUAGES.filter(([value]) => value !== "auto").map(([value, label]) => new Option(label, value)));
-  $("targetLang").replaceChildren(...LANGUAGES.filter(([value]) => value !== "auto").map(([value, label]) => new Option(label, value)));
+  for (const id of ["sourceLang", "targetLang"]) {
+    $(id).replaceChildren(...LANGUAGES.map(([value, label]) => new Option(label, value)));
+  }
 }
 
 function render(settings) {
@@ -212,7 +234,10 @@ async function init() {
 
 $("save").addEventListener("click", save);
 $("testProvider").addEventListener("click", testProvider);
-$("engine").addEventListener("change", () => renderProviderConfig(currentSettings.apiSettings));
+$("engine").addEventListener("change", () => {
+  currentSettings.apiSettings = collectApiSettings();
+  renderProviderConfig(currentSettings.apiSettings);
+});
 $("fontSize").addEventListener("input", (event) => { $("fontSizeValue").value = `${event.target.value}px`; });
 $("swapLang").addEventListener("click", () => {
   const source = $("sourceLang").value;

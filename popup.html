@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -13,10 +13,9 @@
       <div>
         <p class="eyebrow">OPENCHAT TOOLS</p>
         <h1>WhatsApp 翻译</h1>
-        <p class="subhead">双向翻译 · 本地设置 · 可审计</p>
       </div>
       <label class="switch" title="启用或停用翻译">
-        <input id="enabled" type="checkbox">
+        <input id="enabled" type="checkbox" aria-label="启用翻译">
         <span class="switch-track"></span>
       </label>
     </header>
@@ -33,21 +32,39 @@
     <section class="panel stagger" style="--delay: 80ms">
       <div class="panel-heading"><span>翻译引擎</span></div>
       <label>服务商<select id="engine">
-        <option value="google">Google Translate · 免费公开接口</option>
-        <option value="mymemory">MyMemory · 免费回退</option>
-        <option value="deepl">DeepL · API Key</option>
-        <option value="openai">OpenAI · API Key</option>
-        <option value="anthropic">Claude / Anthropic · API Key</option>
-        <option value="gemini">Gemini · API Key</option>
-        <option value="doubao">豆包 / 火山方舟 · API Key</option>
-        <option value="qwen">通义千问 · API Key</option>
-        <option value="relay">OpenAI 兼容中转站 · API Key</option>
+        <optgroup label="常规翻译">
+          <option value="google">Google Translate · 免费公开接口</option>
+          <option value="mymemory">MyMemory · 免费额度</option>
+          <option value="deepl">DeepL · API Key</option>
+        </optgroup>
+        <optgroup label="AI 翻译 · 支持质量设置">
+          <option value="relay">OpenAI 兼容中转站 · API Key</option>
+          <option value="openai">OpenAI · API Key</option>
+          <option value="anthropic">Claude / Anthropic · API Key</option>
+          <option value="gemini">Gemini · API Key</option>
+          <option value="doubao">豆包 / 火山方舟 · API Key</option>
+          <option value="qwen">通义千问 · API Key</option>
+        </optgroup>
       </select></label>
       <div id="providerConfig" class="provider-config"></div>
       <div class="notice">API Key 只保存在本浏览器本地。请求翻译时，消息文字会发送到选定的翻译服务。</div>
+      <label class="check-row"><input id="allowFallback" type="checkbox" aria-describedby="fallbackHelp"><span>允许备用翻译</span></label>
+      <p class="field-help" id="fallbackHelp">当前引擎失败时可尝试 Google Translate 或 MyMemory。关闭后仅使用当前引擎。</p>
     </section>
 
     <section class="panel stagger" style="--delay: 120ms">
+      <div class="panel-heading"><span>AI 翻译质量</span></div>
+      <p class="field-help" id="aiQualityUnavailable">在「翻译引擎」中选择 AI 服务商后，即可设置术语、口吻和对话上下文。</p>
+      <div id="aiQualityFields" hidden>
+        <label>自定义术语和口吻<textarea id="translationGuidance" rows="3" maxlength="800" aria-describedby="guidanceHelp" placeholder="表冠 = crown&#10;用礼貌、简洁的商务口吻"></textarea></label>
+        <p class="field-help" id="guidanceHelp">每行一条，最多 800 字。翻译和测试时一并发给所选 AI。</p>
+        <label class="check-row"><input id="watchTerms" type="checkbox"><span>使用腕表术语</span></label>
+        <label class="check-row"><input id="useChatContext" type="checkbox" aria-describedby="contextHelp"><span>参考此前消息</span></label>
+        <p class="field-help" id="contextHelp">自动和手动翻译时，最多附上同一对话附近的两条前文，每条最多 240 字。仅发给所选 AI。草稿无法确认联系人时，只翻译草稿。</p>
+      </div>
+    </section>
+
+    <section class="panel stagger" style="--delay: 160ms">
       <div class="panel-heading"><span>对话行为</span></div>
       <label class="check-row"><input id="autoDetectIncoming" type="checkbox"><span>自动检测客户语言并翻译为我的语言</span></label>
       <label class="check-row"><input id="autoTranslate" type="checkbox"><span>自动翻译收到的消息</span></label>
@@ -56,15 +73,17 @@
       <label class="check-row"><input id="showOriginal" type="checkbox"><span>保留原文显示</span></label>
     </section>
 
-    <section class="panel stagger" style="--delay: 160ms">
+    <section class="panel stagger" style="--delay: 200ms">
       <div class="panel-heading"><span>外观</span></div>
       <div class="appearance-grid"><label>翻译颜色<input id="translationColor" type="color"></label><label>字号<input id="fontSize" type="range" min="11" max="18" step="1"><output id="fontSizeValue"></output></label></div>
     </section>
 
-    <footer class="actions stagger" style="--delay: 200ms"><button class="primary-button" id="save" type="button">保存设置</button><button class="ghost-button" id="testProvider" type="button">测试当前引擎</button><button class="ghost-button" id="clearCache" type="button">清空缓存</button></footer>
-    <div class="status" id="status" role="status" aria-live="polite"></div>
     <p class="legal">独立开源项目。WhatsApp 是 WhatsApp LLC 的商标。本扩展与 WhatsApp 或 Meta 没有隶属关系。</p>
   </main>
+  <footer class="action-bar">
+    <div class="status" id="status" role="status" aria-live="polite"></div>
+    <div class="actions"><button class="primary-button" id="save" type="button">保存设置</button><button class="ghost-button" id="testProvider" type="button">测试当前引擎</button><button class="ghost-button" id="clearCache" type="button">清空缓存</button></div>
+  </footer>
   <script src="popup.js"></script>
 </body>
 </html>

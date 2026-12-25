@@ -18,6 +18,7 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     style.textContent = stylesheet;
     doc.head.appendChild(style);
     doc.body.innerHTML = '<header data-testid="conversation-info-header" data-id="testchat@c.us"><span dir="auto">Test contact</span></header><main></main><footer><div contenteditable="true" role="textbox"></div></footer>';
+    if (options.pane) doc.body.id = "main";
     let hidden = false;
     Object.defineProperty(doc, "hidden", { get: () => hidden });
     const metrics = { observerCallbacks: 0, guardHit: false, documentScans: 0, subtreeScans: 0, domPasses: 0, observed: 0, unobserved: 0 };
@@ -57,6 +58,7 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
             requests.push(message);
             const reply = () => callback(options.failure ? { ok: false, error: "Test provider unavailable" } : {
               ok: true,
+              providers: message.items.map((item) => options.provider || item.engine),
               translations: message.items.map((item) => options.translate?.(item) ?? (options.echo ? `译文(${item.text})` : "测试译文")),
             });
             if (options.delayed) replies.push(reply);
@@ -150,13 +152,14 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
         select.dispatchEvent(new win.Event("change", { bubbles: true }));
       },
       changeSettings(patch) {
+        const oldValue = { ...settings };
         Object.assign(settings, patch);
-        storageListener({ openchatSettings: { newValue: { ...settings } } }, "local");
+        storageListener({ openchatSettings: { oldValue, newValue: { ...settings } } }, "local");
       },
       addMessage(id = "message1", parent = doc.querySelector("main")) {
         const message = doc.createElement("div");
         message.className = "message-in";
-        message.dataset.id = `false_testchat_${id}`;
+        message.dataset.id = `false_testchat${options.pane ? "@c.us" : ""}_${id}`;
         const text = doc.createElement("span");
         text.className = "selectable-text";
         text.textContent = `Hello ${id}`;
@@ -680,6 +683,95 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     assert(page.requests[0].items[0].source === "zh-CN" && page.requests[0].items[0].target === "es", "Incoming detection changed the reply target");
   }, { settings: { targetLang: "es" } });
 
+  await check("AI uses only preceding nearby text in the same chat without rescanning history", async (page) => {
+    const older = page.addMessage("older");
+    const question = page.addMessage("question");
+    const answer = page.addMessage("answer");
+    answer.dataset.id = "true_testchat@c.us_answer";
+    page.addMessage("foreign").dataset.id = "false_other@c.us_1";
+    page.addMessage("photo").innerHTML = '<img alt="Photo">';
+    page.addMessage("link").querySelector("span").textContent = "https://example.com/private";
+    page.addMessage("offscreen");
+    const current = page.addMessage("current");
+    const later = page.addMessage("later");
+    await wait();
+    for (const msg of [older, answer, question, current, later]) page.showMessage(msg, true);
+    const scans = page.metrics.subtreeScans;
+    current.querySelector(".wst-message-action").click();
+    await wait();
+    const request = page.requests[0].items[0];
+    assert(request.role === "customer" && request.source === "auto", "Wrong incoming role or source");
+    assert(JSON.stringify(request.context) === JSON.stringify([
+      { role: "customer", text: "Hello question" }, { role: "me", text: "Hello answer" },
+    ]), "Incorrect incoming context: " + JSON.stringify(request.context));
+    assert(current.querySelector(".wst-translation-label").textContent.includes("中转站"), "Provider not shown");
+    page.selectReplyLanguage("es-MX");
+    await wait(0);
+    const composer = page.doc.querySelector("[contenteditable]");
+    composer.textContent = "再确认一下";
+    page.doc.querySelector(".wst-compose-action").click();
+    await wait();
+    const draft = page.requests[1].items[0];
+    assert(draft.role === "me" && draft.target === "es-MX", "Draft lost locale or role");
+    assert(draft.context.map((row) => row.text).join("|") === "Hello current|Hello later", "Draft context included a translation or skipped the newest messages");
+    assert(page.metrics.subtreeScans === scans, "Context collection rescanned the chat");
+  }, { pane: true, offscreen: true, settings: { engine: "relay", useChatContext: true, autoTranslate: false } });
+
+  await check("context skips other contacts, media and pure links and stops on uncertain identity", async (page) => {
+    page.addMessage("useful");
+    page.addMessage("foreign").dataset.id = "false_other@c.us_1";
+    page.addMessage("photo").innerHTML = '<img alt="Photo">';
+    page.addMessage("link").querySelector("span").textContent = "https://example.com/private";
+    const current = page.addMessage("current");
+    await wait();
+    current.querySelector(".wst-message-action").click();
+    await wait();
+    const context = page.requests[0].items[0].context;
+    assert(context.length === 1 && context[0].text === "Hello useful", "Unrelated message in context");
+    page.doc.querySelector("header span").textContent = "Next contact";
+    await wait();
+    current.querySelector(".wst-message-action").click();
+    await wait();
+    assert(page.requests[1].items[0].context.length === 0, "Context leaked while switching contacts");
+  }, { pane: true, settings: { engine: "gemini", useChatContext: true, autoTranslate: false } });
+
+  await check("same-name drafts never use old bubbles as proof of the contact", async (page) => {
+    const header = page.doc.querySelector("header");
+    delete header.dataset.id;
+    page.addMessage("previous");
+    const current = page.addMessage("current");
+    await wait();
+    current.querySelector(".wst-message-action").click();
+    await wait(0);
+    assert(page.requests[0].items[0].context[0]?.text === "Hello previous", "Matched message IDs should suffice for a bubble");
+    header.replaceWith(header.cloneNode(true));
+    const editor = page.doc.querySelector("[contenteditable]");
+    const next = editor.cloneNode(false);
+    next.textContent = "请确认";
+    editor.replaceWith(next);
+    await wait();
+    page.doc.querySelector(".wst-compose-action").click();
+    await wait(0);
+    assert(page.requests[1].items[0].context.length === 0, "Old contact's context leaked into the new draft");
+    assert(next.textContent === "测试译文", "A missing header ID should not block draft translation");
+  }, { pane: true, settings: { engine: "relay", useChatContext: true, autoTranslate: false } });
+
+  await check("a fallback is labeled on messages and cannot trigger shortcut auto-send", async (page) => {
+    const message = page.addMessage("fallback");
+    await wait();
+    assert(message.querySelector(".wst-translation-label").textContent.includes("备用 Google"), "Silent fallback in chat");
+    const composer = page.doc.querySelector("[contenteditable]");
+    composer.parentElement.insertAdjacentHTML("beforeend", '<button data-testid="send">Send</button>');
+    let sends = 0;
+    composer.parentElement.querySelector("button").addEventListener("click", () => sends++);
+    composer.textContent = "暂时不要发货";
+    composer.dispatchEvent(new page.win.KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true }));
+    await wait(250);
+    const status = page.doc.querySelector(".wst-compose-status").textContent;
+    assert(status.includes("备用 Google") && status.includes("请检查"), "Fallback status missing");
+    assert(composer.textContent === "测试译文" && !sends, "Fallback should remain a draft");
+  }, { provider: "google", settings: { engine: "relay", sendAfterTranslate: true } });
+
   await check("offscreen history is deferred and entering view starts translation", async (page) => {
     const message = page.addMessage("outside");
     await wait();
@@ -738,7 +830,21 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     group.remove();
     await wait();
     assert(page.metrics.unobserved === 1000, "Removed history still observed");
-  }, { realVisibility: true });
+  }, { realVisibility: true, pane: true, settings: { engine: "relay", useChatContext: true } });
+
+  await check("new quality settings replace old results while style edits stay local", async (page) => {
+    const message = page.addMessage("model");
+    await wait();
+    page.changeSettings({ translationGuidance: "crown = 表冠" });
+    await wait();
+    page.changeSettings({ apiSettings: { relay: { model: "other" } } });
+    await wait();
+    assert(page.requests.length === 3, "A change to glossary or model reused an outdated translation");
+    page.changeSettings({ fontSize: 16 });
+    await wait();
+    assert(page.requests.length === 3, "Style edits retransmitted the chat");
+    assert(message.querySelector(".wst-translation-row").style.getPropertyValue("--wst-size") === "16px", "Font size did not update");
+  }, { settings: { engine: "relay" } });
 
   await check("failed automatic translations do not retry on every hover", async (page) => {
     const message = page.addMessage("failed");
@@ -746,9 +852,12 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     for (let i = 0; i < 10; i++) message.dispatchEvent(new page.win.Event("pointerover", { bubbles: true }));
     await wait();
     assert(page.requests.length === 1, "A failed provider was flooded with retries");
+    assert(!message.querySelector(".wst-translation-row"), "Automatic failure left noise in the chat");
     message.querySelector(".wst-message-action").click();
     await wait();
     assert(page.requests.length === 2, "Explicit retry was blocked");
+    const feedback = message.querySelector(".wst-translation-row[role='status']");
+    assert(feedback?.textContent.includes("翻译失败") && !feedback.textContent.includes("Test provider"), "Manual error missing or leaked provider output");
   }, { failure: true });
 
   await check("translation controls reserve their own row outside the native composer", async (page) => {

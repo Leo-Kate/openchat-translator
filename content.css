@@ -17,6 +17,13 @@
   animation: wst-exit 130ms ease-in both;
 }
 
+.wst-translation-row[data-error="true"] {
+  background: #fff1f2;
+  border-color: #be123c;
+  color: #9f1239;
+  font-size: 12px;
+}
+
 .wst-translation-text {
   flex: 1;
   min-width: 0;
@@ -27,7 +34,9 @@
 
 .wst-translation-label {
   color: color-mix(in srgb, var(--wst-color, #2563eb) 70%, #64748b);
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  max-width: 38%;
+  overflow-wrap: anywhere;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: .04em;
@@ -42,6 +51,7 @@
   color: var(--wst-color, #2563eb);
   cursor: pointer;
   display: inline-flex;
+  flex-shrink: 0;
   font: 700 11px/1 system-ui, sans-serif;
   height: 19px;
   justify-content: center;
@@ -114,7 +124,7 @@
   gap: 4px;
 }
 
-.wst-reply-select { max-width: 96px; padding: 0 4px; }
+.wst-reply-select { max-width: 174px; padding: 0 4px; }
 
 .wst-compose-tools {
   align-items: center;

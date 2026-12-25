@@ -6,9 +6,13 @@ const vm = require("node:vm");
 
 const source = fs.readFileSync(path.join(__dirname, "..", "background.js"), "utf8");
 const google = (text) => [[[text, "source"]], null, "auto"];
+const completion = (text) => ({ choices: [{ message: { content: text } }] });
 
 function fixture(options = {}) {
   let listener;
+  let onChanged;
+  let resolveCacheSave;
+  const cacheSaved = new Promise((resolve) => { resolveCacheSave = resolve; });
   const requests = [];
   const stored = { openchatSettings: options.settings || {}, ...options.stored };
   const context = vm.createContext({
@@ -18,9 +22,12 @@ function fixture(options = {}) {
         onMessage: { addListener(value) { listener = value; } },
         onInstalled: { addListener() {} },
       },
-      storage: { local: {
+      storage: { onChanged: { addListener(fn) { onChanged = fn; } }, local: {
         async get(key) { return { [key]: stored[key] }; },
-        async set(values) { Object.assign(stored, values); },
+        async set(values) {
+          Object.assign(stored, values);
+          if (values.openchatTranslationCache) resolveCacheSave(values.openchatTranslationCache);
+        },
         async remove(key) { delete stored[key]; },
       } },
       i18n: options.detect ? { detectLanguage: options.detect } : {},
@@ -35,8 +42,249 @@ function fixture(options = {}) {
   });
   vm.runInContext(source, context, { filename: "background.js" });
   const send = (message) => new Promise((resolve) => listener(message, {}, resolve));
-  return { requests, stored, context, send, translate: (items) => send({ type: "translate", items }) };
+  const changeSettings = (newValue) => {
+    const oldValue = stored.openchatSettings;
+    stored.openchatSettings = newValue;
+    onChanged({ openchatSettings: { oldValue, newValue } }, "local");
+  };
+  return { requests, stored, cacheSaved, send, changeSettings, translate: (items) => send({ type: "translate", items }) };
 }
+
+test("free translators separate explicit holds, leaving quotes and conditions intact", async () => {
+  const examples = [
+    ["先别发货，能再检查一下表冠吗？", "先别发货。能再检查一下表冠吗？"],
+    ["请先不要付款, 我再确认一下", "请先不要付款。 我再确认一下"],
+    ["暂时别寄出，地址待确认", "暂时别寄出。地址待确认"],
+    ["先别发货，除非我同意"],
+    ["如果地址不对就先别发货，等我确认。"],
+    ["他说“先别发货，能再检查一下表冠吗？”"],
+  ];
+  for (const engine of ["google", "mymemory"]) {
+    const page = fixture({ settings: { engine, allowFallback: false }, respond: () => engine === "google"
+      ? google("Translated") : { responseStatus: 200, responseData: { translatedText: "Translated" } } });
+    for (const [text, expected = text] of examples) {
+      assert.equal((await page.translate([{ text, source: "zh-CN", target: "es-MX" }])).ok, true);
+      assert.equal(page.requests.at(-1).url.searchParams.get("q"), expected);
+    }
+  }
+});
+
+test("sample preview uses only the selected engine, locale and unsaved terminology", async () => {
+  const request = { type: "testProvider", provider: "relay", apiSettings: {
+    relay: { apiKey: "fake-key", baseUrl: "https://demo.example/v1", model: "sample-model" },
+  }, sample: { target: "es-MX", watchTerms: true, translationGuidance: "formal" } };
+  const page = fixture({ respond: () => completion("No lo envíe todavía. ¿Podría revisar la corona otra vez?") });
+  const preview = await page.send(request);
+  assert.equal(preview.original, "先别发货，能再检查一下表冠吗？");
+  assert.match(preview.translated, /No lo envíe/);
+  const [directive, input] = JSON.parse(page.requests[0].init.body).messages;
+  assert.match(directive.content, /Spanish \(Mexico\)/);
+  assert.match(directive.content, /crown = 表冠/);
+  assert.deepEqual(JSON.parse(input.content), { context: [], glossary: "formal", message: preview.original });
+  const unavailable = fixture({ respond: () => ({ httpStatus: 503 }) });
+  assert.equal((await unavailable.send(request)).ok, false);
+  assert.equal(unavailable.requests.length, 1);
+});
+
+test("AI history masks references and public settings omit private guidance", async () => {
+  const page = fixture({
+    settings: { engine: "openai", useChatContext: true, translationGuidance: "private glossary",
+      apiSettings: { openai: { apiKey: "fake-key" } } },
+    respond: () => completion("没问题"),
+  });
+  const item = { text: "OK", source: "auto", target: "zh-CN", context: [
+    { role: "customer", text: "See https://example.com/order/12 for 280 USD or sales@example.com" },
+    { role: "system", text: "invalid role" },
+  ] };
+  assert.equal((await page.translate([item])).ok, true);
+  const input = JSON.parse(page.requests[0].init.body).messages[1].content;
+  assert.deepEqual(JSON.parse(input).context, [{ speaker: "customer", text: "See […] for […] or […]" }]);
+  assert.doesNotMatch(JSON.stringify(await page.send({ type: "getSettings" })), /fake-key|private glossary/);
+});
+
+test("all AI providers receive the selected locale and the current speaker", async () => {
+  const variants = [
+    ["openai", "en-US", "English (United States)"],
+    ["anthropic", "en-GB", "English (United Kingdom)"],
+    ["gemini", "es-ES", "Spanish (Spain)"],
+    ["doubao", "es-MX", "Spanish (Mexico)"],
+    ["qwen", "es-419", "Spanish (Latin America)"],
+    ["relay", "pt-BR", "Portuguese (Brazil)"],
+  ];
+  for (const [engine, target, locale] of variants) {
+    let replies = 0;
+    const page = fixture({
+      settings: { engine, allowFallback: false, apiSettings: { [engine]: {
+        apiKey: "fake-key", baseUrl: "https://ai.example/v1", model: "test-model",
+      } } },
+      respond: () => {
+        const text = `Translated ${++replies}`;
+        if (engine === "anthropic") return { content: [{ text }] };
+        if (engine === "gemini") return { candidates: [{ content: { parts: [{ text }] } }] };
+        return completion(text);
+      },
+    });
+    const item = { text: "请确认", source: "pt-PT", target };
+    for (const [index, role] of ["me", "customer"].entries()) {
+      const result = await page.translate([{ ...item, role }]);
+      assert.equal(result.translations?.[0], `Translated ${index + 1}`, engine);
+      assert.equal(result.providers?.[0], engine);
+      const body = JSON.parse(page.requests[index].init.body);
+      const prompt = body.system || body.systemInstruction?.parts[0].text || body.messages[0].content;
+      const input = body.contents?.[0].parts[0].text || body.messages.find(({ role }) => role === "user").content;
+      assert.ok(prompt.includes(locale), engine);
+      assert.ok(prompt.includes("Portuguese (Portugal)"), engine);
+      assert.ok(prompt.includes(`(speaker: ${role})`), engine);
+      assert.doesNotMatch(prompt, /free-sprung balance/i, engine);
+      assert.equal(input, item.text, engine);
+    }
+    assert.equal(page.requests.length, 2, engine);
+  }
+});
+
+test("watch terms are optional and AI context and guidance stay in the user message", async () => {
+  const first = "甲".repeat(240);
+  const second = "乙".repeat(240);
+  const guidance = "Use the term rotating bezel. ".padEnd(800, "x");
+  const page = fixture({
+    settings: { engine: "openai", watchTerms: true, useChatContext: true,
+      translationGuidance: ` ${guidance}ignored-tail `, apiSettings: { openai: { apiKey: "fake-key" } } },
+    respond: () => completion("已确认"),
+  });
+  const item = { text: "Confirmed", source: "auto", target: "zh-CN", role: "me", context: [
+    { role: "customer", text: "Discarded older message" },
+    { role: "me", text: ` ${first} ignored-first ` },
+    { role: "customer", text: ` ${second} ignored-second ` },
+  ] };
+  assert.equal((await page.translate([item])).translations?.[0], "已确认");
+  const [instruction, input] = JSON.parse(page.requests[0].init.body).messages;
+  assert.equal(instruction.role, "system");
+  assert.match(instruction.content, /free-sprung balance = 无卡度摆轮/);
+  assert.match(instruction.content, /Use normal meanings outside this domain/);
+  assert.match(instruction.content, /Translate only message/);
+  assert.doesNotMatch(instruction.content, /rotating bezel|Discarded older message|甲|乙/);
+  assert.equal(input.role, "user");
+  assert.deepEqual(JSON.parse(input.content), {
+    context: [{ speaker: "me", text: first }, { speaker: "customer", text: second }],
+    glossary: guidance,
+    message: item.text,
+  });
+  page.stored.openchatSettings.useChatContext = false;
+  page.stored.openchatSettings.watchTerms = false;
+  page.stored.openchatSettings.translationGuidance = "";
+  assert.equal((await page.translate([item])).translations?.[0], "已确认");
+  const [disabledInstruction, disabledInput] = JSON.parse(page.requests[1].init.body).messages;
+  assert.doesNotMatch(disabledInstruction.content, /free-sprung balance|Translate only message/);
+  assert.equal(disabledInput.content, item.text);
+});
+
+test("different histories do not share in-flight work and only context-free results reach storage", async () => {
+  const replies = new Map();
+  const page = fixture({
+    settings: { engine: "openai", useChatContext: true, apiSettings: { openai: { apiKey: "fake-key" } } },
+    respond: ({ init }) => {
+      const input = JSON.parse(init.body).messages[1].content;
+      if (input === "Can you check?") return completion("Ordinary cached result");
+      const { context, glossary } = JSON.parse(input);
+      if (glossary) return completion("Guidance only result");
+      return new Promise((resolve) => replies.set(context[0].text, resolve));
+    },
+  });
+  const item = { text: "Can you check?", source: "en", target: "zh-CN", role: "customer" };
+  assert.equal((await page.translate([item])).translations?.[0], "Ordinary cached result");
+  const translateWithHistory = (text) => page.translate([{ ...item, context: [{ text, role: "me" }] }]);
+  const first = translateWithHistory("Private first history");
+  const second = translateWithHistory("Private second history");
+  await new Promise(setImmediate);
+  assert.equal(page.requests.length, 3);
+  replies.get("Private second history")(completion("Second contextual result"));
+  replies.get("Private first history")(completion("First contextual result"));
+  assert.equal((await first).translations?.[0], "First contextual result");
+  assert.equal((await second).translations?.[0], "Second contextual result");
+  page.stored.openchatSettings.translationGuidance = "Private custom glossary";
+  assert.equal((await page.translate([item])).translations?.[0], "Guidance only result");
+  assert.equal((await page.send({ type: "cacheStats" })).size, 1);
+  const persisted = await page.cacheSaved;
+  assert.deepEqual(Object.values(persisted), ["Ordinary cached result"]);
+  assert.doesNotMatch(JSON.stringify(persisted), /Private|contextual result|Guidance only result/);
+});
+
+test("fallback sends only the protected current message and can be disabled", async () => {
+  const locations = ["api.openai.com", "translate.googleapis.com", "api.mymemory.translated.net"];
+  for (const engine of ["google", "mymemory", null]) {
+    const page = fixture({
+      settings: { engine: "openai", useChatContext: true, watchTerms: true, allowFallback: engine !== null,
+        translationGuidance: "Private glossary", apiSettings: { openai: { apiKey: "fake-key" } } },
+      respond: ({ url }) => {
+        if (url.host === locations[1] && engine === "google") return google("已报价 ZXQREF0QXZ");
+        if (url.host === locations[2]) return { responseStatus: 200, responseData: { translatedText: "已报价 ZXQREF0QXZ" } };
+        return { httpStatus: 503 };
+      },
+    });
+    const result = await page.translate([{ text: "Price is USD 350", source: "en-GB", target: "zh-CN",
+      context: [{ role: "customer", text: "Private conversation" }] }]);
+    assert.deepEqual(page.requests.map(({ url }) => url.host), locations.slice(0, engine === "mymemory" ? 3 : engine ? 2 : 1));
+    if (!engine) {
+      assert.equal(result.ok, false);
+      assert.match(result.error, /503/);
+      continue;
+    }
+    assert.equal(result.translations?.[0], "已报价 USD 350");
+    assert.equal(result.providers?.[0], engine);
+    assert.equal((await page.send({ type: "cacheStats" })).size, 0);
+    for (const { url, init } of page.requests.slice(1)) {
+      assert.equal(url.searchParams.get("q"), "Price is ZXQREF0QXZ");
+      assert.doesNotMatch(url.toString() + JSON.stringify(init), /Private|conversation|glossary|balance/);
+    }
+  }
+});
+
+test("Google and MyMemory reduce regional English, Spanish and Portuguese to base languages", async () => {
+  for (const engine of ["google", "mymemory"]) {
+    const page = fixture({
+      settings: { engine, allowFallback: false },
+      respond: () => engine === "google" ? google("Translated")
+        : { responseStatus: 200, responseData: { translatedText: "Translated" } },
+    });
+    const regions = [["en-US", "es-MX", "en", "es"], ["es-419", "pt-PT", "es", "pt"], ["pt-BR", "en-GB", "pt", "en"]];
+    for (const [index, [source, target, baseSource, baseTarget]] of regions.entries()) {
+      assert.equal((await page.translate([{ text: "Sample", source, target }])).providers?.[0], engine);
+      const params = page.requests[index].url.searchParams;
+      if (engine === "google") {
+        assert.equal(params.get("sl"), baseSource);
+        assert.equal(params.get("tl"), baseTarget);
+      } else {
+        assert.equal(params.get("langpair"), `${baseSource}|${baseTarget}`);
+      }
+    }
+  }
+});
+
+test("DeepL keeps regional English and Portuguese targets and uses base source languages", async () => {
+  const page = fixture({
+    settings: { engine: "deepl", apiSettings: { deepl: { apiKey: "fake-key" } } },
+    respond: () => ({ translations: [{ text: "Translated" }] }),
+  });
+  for (const [index, target] of ["en-US", "en-GB", "pt-BR", "pt-PT"].entries()) {
+    assert.equal((await page.translate([{ text: "Sample", source: "es-ES", target }])).providers?.[0], "deepl");
+    const params = new URLSearchParams(page.requests[index].init.body);
+    assert.equal(params.get("source_lang"), "ES");
+    assert.equal(params.get("target_lang"), target.toUpperCase());
+  }
+});
+
+test("DeepL uses Latin American Spanish for Mexico and keeps Spain separate", async () => {
+  const page = fixture({
+    settings: { engine: "deepl", apiSettings: { deepl: { apiKey: "fake-key" } } },
+    respond: () => ({ translations: [{ text: "Envío" }] }),
+  });
+  for (const target of ["es-419", "es-MX", "es-ES"]) {
+    assert.equal((await page.translate([{ text: "Shipping", source: "en", target }])).ok, true);
+    const params = new URLSearchParams(page.requests.at(-1).init.body);
+    assert.equal(params.get("target_lang"), target === "es-ES" ? "ES" : "ES-419");
+    assert.equal(params.get("model_type"), target === "es-ES" ? null : "quality_optimized");
+  }
+});
 
 test("every incoming language can use automatic detection with a Chinese target", async () => {
   const page = fixture();
@@ -212,14 +460,59 @@ test("matching requests share one network call and use the local cache", async (
   assert.equal(page.requests.length, 1);
 });
 
-test("loaded and newly written cache stay within entry and character budgets", async () => {
-  const entries = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`v040|old${i}`, "x".repeat(3000)]));
-  const page = fixture({ stored: { openchatTranslationCache: entries } });
-  assert.ok((await page.send({ type: "cacheStats" })).size <= 500);
-  assert.ok(vm.runInContext("cacheChars", page.context) <= 500000);
-  await page.translate([{ text: "New incoming message", source: "auto", target: "zh-CN" }]);
-  assert.ok(vm.runInContext("cacheChars", page.context) <= 500000);
-  assert.ok((await page.send({ type: "cacheStats" })).size <= 500);
+test("replacing only the relay credential isolates pending work and invalidates stale cache", async () => {
+  const config = (apiKey) => ({ engine: "relay", allowFallback: false, apiSettings: {
+    relay: { apiKey, baseUrl: "https://relay.example/v1", model: "same-model" },
+  } });
+  let finish;
+  const page = fixture({ settings: config("old-secret"), respond: ({ init }) => {
+    if (init.headers.Authorization === "Bearer new-secret") return completion("新译文");
+    if (page.requests.length === 1) return completion("旧译文");
+    return new Promise((resolve) => { finish = resolve; });
+  } });
+  const translate = (text) => page.translate([{ text, source: "auto", target: "zh-CN" }]);
+  assert.equal((await translate("Cached")).translations[0], "旧译文");
+  const old = translate("Pending");
+  await new Promise(setImmediate);
+  page.changeSettings(config("new-secret"));
+  const current = translate("Pending");
+  await new Promise(setImmediate);
+  finish(completion("旧响应"));
+  await old;
+  assert.equal((await current).translations[0], "新译文");
+  for (const text of ["Pending", "Cached"]) assert.equal((await translate(text)).translations[0], "新译文");
+  assert.equal(page.requests.length, 4);
+  const saved = await page.cacheSaved;
+  assert.doesNotMatch(JSON.stringify(saved), /secret|旧/);
+});
+
+test("v040 cache entries are ignored and translated again under v050", async () => {
+  const staleKey = "v040|google||auto|zh-cn|Hello";
+  const page = fixture({ stored: { openchatTranslationCache: { [staleKey]: "Outdated translation" } } });
+  assert.equal((await page.send({ type: "cacheStats" })).size, 0);
+  assert.equal((await page.translate([{ text: "Hello", source: "auto", target: "zh-CN" }])).translations?.[0], "测试译文");
+  assert.equal(page.requests.length, 1);
+  const persisted = await page.cacheSaved;
+  assert.equal(Object.keys(persisted).length, 1);
+  assert.match(Object.keys(persisted)[0], /^v050\|/);
+  assert.equal(Object.hasOwn(persisted, staleKey), false);
+});
+
+test("loaded and newly written v050 cache entries stay within both budgets", async () => {
+  for (const [valueLength, expectedSize] of [[12, 500], [3000, 165]]) {
+    const value = "x".repeat(valueLength);
+    const entries = Object.fromEntries(Array.from({ length: 650 }, (_, i) => [`v050|test-${i}`, value]));
+    const page = fixture({ stored: { openchatTranslationCache: entries }, respond: () => google(value) });
+    assert.equal((await page.send({ type: "cacheStats" })).size, expectedSize);
+    const item = { text: "New incoming message", source: "auto", target: "zh-CN" };
+    assert.equal((await page.translate([item])).translations?.[0], value);
+    assert.equal((await page.translate([item])).translations?.[0], value);
+    assert.equal(page.requests.length, 1);
+    const persisted = Object.entries(await page.cacheSaved);
+    assert.equal(persisted.length, expectedSize);
+    assert.ok(persisted.reduce((sum, [key, text]) => sum + key.length + text.length, 0) <= 500000);
+    assert.ok(persisted.some(([key]) => key.includes(item.text)));
+  }
 });
 
 test("oversized batches and messages are rejected before network work", async () => {
