@@ -47,6 +47,7 @@ test("every incoming language can use automatic detection with a Chinese target"
   assert.ok(page.requests.every(({ url }) => url.searchParams.get("sl") === "auto" && url.searchParams.get("tl") === "zh-CN"));
   const settings = await page.send({ type: "getSettings" });
   assert.equal(settings.settings.autoDetectIncoming, true);
+  assert.equal("apiSettings" in settings.settings, false);
 });
 
 test("DeepL auto detection omits source_lang instead of sending AUTO", async () => {
@@ -73,13 +74,27 @@ test("ordinary prose is translated while URLs and wallet identifiers remain exac
   assert.equal(result.translations[0], `请查看 ${url}，地址是 ${address}`);
 });
 
+test("punctuation around a link stays outside its balanced parentheses", async () => {
+  const input = "See (HTTPS://example.com/Model_(blue)).";
+  const page = fixture({ respond: ({ url }) => {
+    assert.equal(url.searchParams.get("q"), "See (ZXQREF0QXZ).");
+    return google("参见（ZXQREF0QXZ）。");
+  } });
+  const result = await page.translate([{ text: input, source: "auto", target: "zh-CN" }]);
+  assert.equal(result.translations?.[0], "参见（HTTPS://example.com/Model_(blue)）。");
+});
+
 test("a provider that corrupts a reference falls back without displaying a damaged URL", async () => {
   const page = fixture({
     settings: { engine: "relay", apiSettings: { relay: { apiKey: "test-key", baseUrl: "https://relay.example/v1", model: "test" } } },
     respond: ({ url, init }) => {
       if (url.host === "relay.example") {
-        const prompt = JSON.parse(init.body).messages[0].content;
-        assert.ok(prompt.includes("Never add facts, promises or explanations"));
+        const [instruction, input] = JSON.parse(init.body).messages;
+        assert.equal(instruction.role, "system");
+        assert.match(instruction.content, /negation, uncertainty/);
+        assert.match(instruction.content, /Never add facts, promises or explanations/);
+        assert.equal(input.role, "user");
+        assert.equal(input.content, "Please see ZXQREF0QXZ");
         return { choices: [{ message: { content: "请查看被损坏的标记" } }] };
       }
       return google("请查看 ZXQREF0QXZ");
@@ -87,19 +102,90 @@ test("a provider that corrupts a reference falls back without displaying a damag
   });
   const result = await page.translate([{ text: "Please see https://example.com/123", source: "auto", target: "zh-CN" }]);
   assert.equal(result.translations[0], "请查看 https://example.com/123");
+  assert.equal(result.providers[0], "google");
   assert.equal(page.requests.length, 2);
+});
+
+test("amounts, units, model numbers, emails and literal tokens survive across paragraphs", async () => {
+  const input = "Do you have a M126610LN-0001 in 41 mm for USD 1,250.00–1,300.50?\n\nIs $350 for DD4130 V2 correct?\nEmail sales+test@example.com. Code ZXQREF0QXZ.";
+  const page = fixture({ respond: ({ url }) => {
+    assert.equal(url.searchParams.get("q"), "Do you have a ZXQXREF0QXZ in ZXQXREF1QXZ for ZXQXREF2QXZ? ZXQXREF3QXZ\nIs ZXQXREF4QXZ for ZXQXREF5QXZ ZXQXREF6QXZ correct? ZXQXREF7QXZ\nEmail ZXQXREF8QXZ. Code ZXQXREF9QXZ.");
+    return google("你们有 ZXQXREF1QXZ 的 ZXQXREF0QXZ，价格是 ZXQXREF2QXZ 吗？ ZXQXREF3QXZ ZXQXREF5QXZ ZXQXREF6QXZ 是 ZXQXREF4QXZ 吗？ ZXQXREF7QXZ 邮箱 ZXQXREF8QXZ。代码 ZXQXREF9QXZ。");
+  } });
+  const result = await page.translate([{ text: input, source: "auto", target: "zh-CN" }]);
+  assert.equal(result.translations?.[0], "你们有 41 mm 的 M126610LN-0001，价格是 USD 1,250.00–1,300.50 吗？\n\nDD4130 V2 是 $350 吗？\n邮箱 sales+test@example.com。代码 ZXQREF0QXZ。");
+  assert.equal(result.providers[0], "google");
+});
+
+test("missing, duplicated or invented placeholders are rejected", async () => {
+  for (const output of ["请发报价", "ZXQREF0QXZ ZXQREF0QXZ", "ZXQREF0QXZ ZXQREF1QXZ"]) {
+    const page = fixture({ respond: () => google(output) });
+    const result = await page.translate([{ text: "Is it USD 350?", source: "en", target: "zh-CN" }]);
+    assert.equal(result.ok, false);
+    assert.match(result.error, /changed a protected reference/);
+  }
+});
+
+test("explicitly incomplete AI results fall back, then the selected provider can recover", async () => {
+  const source = "Do not send it yet.\n\nCould you check tomorrow?";
+  for (const engine of ["openai", "anthropic", "gemini"]) {
+    let attempts = 0;
+    const page = fixture({
+      settings: { engine, apiSettings: { [engine]: { apiKey: "fake-key" } } },
+      respond: ({ url, init }) => {
+        const translated = "请先别发。 ZXQREF0QXZ\n你明天能查一下吗？";
+        if (url.host === "translate.googleapis.com") return google(translated);
+        attempts++;
+        const body = JSON.parse(init.body);
+        const prompt = body.messages?.find((message) => message.role === "system")?.content
+          || body.system || body.systemInstruction.parts[0].text;
+        const user = body.messages?.find((message) => message.role === "user")?.content
+          || body.contents[0].parts[0].text;
+        assert.match(prompt, /paragraph and line breaks/);
+        assert.equal(user, "Do not send it yet. ZXQREF0QXZ\nCould you check tomorrow?");
+        const partial = "请先别发。 ZXQREF0QXZ\n你明天能";
+        if (engine === "openai") return {
+          choices: [{ finish_reason: attempts === 1 ? "length" : "stop", message: { content: attempts === 1 ? partial : translated } }],
+        };
+        if (engine === "anthropic") return {
+          stop_reason: attempts === 1 ? "max_tokens" : "end_turn",
+          content: [{ text: attempts === 1 ? partial : translated }],
+        };
+        return {
+          candidates: [{
+            finishReason: attempts === 1 ? "MAX_TOKENS" : "STOP",
+            content: { parts: [{ text: "Private thought", thought: true }, { text: attempts === 1 ? partial : translated }] },
+          }],
+        };
+      },
+    });
+    const item = { text: source, source: "auto", target: "zh-CN" };
+    const fallback = await page.translate([item]);
+    assert.equal(fallback.translations?.[0], "请先别发。\n\n你明天能查一下吗？", engine);
+    assert.equal(fallback.providers[0], "google", engine);
+    assert.equal((await page.send({ type: "cacheStats" })).size, 0, engine);
+    const recovered = await page.translate([item]);
+    assert.equal(recovered.translations?.[0], fallback.translations[0], engine);
+    assert.equal(recovered.providers[0], engine);
+    assert.equal((await page.translate([item])).providers[0], engine);
+    assert.equal(page.requests.length, 3, engine);
+  }
 });
 
 test("MyMemory resolves a concrete source with the built-in detector", async () => {
   const page = fixture({
     settings: { engine: "mymemory" },
-    detect: async () => ({ languages: [{ language: "ru", percentage: 99 }] }),
+    detect: async (text) => {
+      assert.equal(text, "Скажите цену USD 350");
+      return { languages: [{ language: "ru", percentage: 99 }] };
+    },
     respond: ({ url }) => {
       assert.equal(url.searchParams.get("langpair"), "ru|zh-CN");
-      return { responseStatus: 200, responseData: { translatedText: "请告诉我价格" } };
+      assert.equal(url.searchParams.get("q"), "Скажите цену ZXQREF0QXZ");
+      return { responseStatus: 200, responseData: { translatedText: "请告诉我 ZXQREF0QXZ 的价格" } };
     },
   });
-  assert.equal((await page.translate([{ text: "Скажите цену", source: "auto", target: "zh-CN" }])).translations[0], "请告诉我价格");
+  assert.equal((await page.translate([{ text: "Скажите цену USD 350", source: "auto", target: "zh-CN" }])).translations[0], "请告诉我 USD 350 的价格");
 });
 
 test("a MyMemory service error is never returned as a successful translation", async () => {
@@ -127,7 +213,7 @@ test("matching requests share one network call and use the local cache", async (
 });
 
 test("loaded and newly written cache stay within entry and character budgets", async () => {
-  const entries = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`old${i}`, "x".repeat(3000)]));
+  const entries = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`v040|old${i}`, "x".repeat(3000)]));
   const page = fixture({ stored: { openchatTranslationCache: entries } });
   assert.ok((await page.send({ type: "cacheStats" })).size <= 500);
   assert.ok(vm.runInContext("cacheChars", page.context) <= 500000);

@@ -17,7 +17,7 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     const style = doc.createElement("style");
     style.textContent = stylesheet;
     doc.head.appendChild(style);
-    doc.body.innerHTML = '<header data-testid="conversation-info-header"><span dir="auto">Test contact</span></header><main></main><footer><div contenteditable="true" role="textbox"></div></footer>';
+    doc.body.innerHTML = '<header data-testid="conversation-info-header" data-id="testchat@c.us"><span dir="auto">Test contact</span></header><main></main><footer><div contenteditable="true" role="textbox"></div></footer>';
     let hidden = false;
     Object.defineProperty(doc, "hidden", { get: () => hidden });
     const metrics = { observerCallbacks: 0, guardHit: false, documentScans: 0, subtreeScans: 0, domPasses: 0, observed: 0, unobserved: 0 };
@@ -44,8 +44,10 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     const intervals = new Map();
     const observers = [];
     const timeouts = new Set();
+    let heldDomPasses;
     let intervalId = 0;
     let storageListener;
+    const stored = { ...options.stored };
     const chrome = {
       runtime: {
         id: "test-extension",
@@ -53,14 +55,24 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
           if (message.type === "getSettings") callback({ ok: true, settings });
           else {
             requests.push(message);
-            const reply = () => callback(options.failure ? { ok: false, error: "Test provider unavailable" } : { ok: true, translations: message.items.map((item) => options.echo ? `译文(${item.text})` : "测试译文") });
+            const reply = () => callback(options.failure ? { ok: false, error: "Test provider unavailable" } : {
+              ok: true,
+              translations: message.items.map((item) => options.translate?.(item) ?? (options.echo ? `译文(${item.text})` : "测试译文")),
+            });
             if (options.delayed) replies.push(reply);
             else reply();
           }
         },
       },
       storage: {
-        local: { get(key, callback) { callback({}); }, set(value, callback) { callback(); } },
+        local: {
+          get(key, callback) { callback(stored); },
+          set(value, callback) {
+            Object.assign(stored, value);
+            storageListener(Object.fromEntries(Object.entries(value).map(([key, newValue]) => [key, { newValue }])), "local");
+            callback();
+          },
+        },
         onChanged: { addListener(listener) { storageListener = listener; } },
       },
     };
@@ -87,7 +99,11 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     }
     const captureTimeout = (callback, delay) => {
       if (delay === 80) metrics.domPasses++;
-      const id = win.setTimeout(() => { timeouts.delete(id); callback(); }, delay);
+      const id = win.setTimeout(() => {
+        timeouts.delete(id);
+        if (delay === 80 && heldDomPasses) heldDomPasses.set(id, callback);
+        else callback();
+      }, delay);
       timeouts.add(id);
       return id;
     };
@@ -113,13 +129,26 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
       chrome, GuardedObserver, VisibilityObserver,
       (callback) => { const id = ++intervalId; intervals.set(id, callback); return id; },
       (id) => intervals.delete(id), captureTimeout,
-      (id) => { win.clearTimeout(id); timeouts.delete(id); },
+      (id) => { win.clearTimeout(id); timeouts.delete(id); heldDomPasses?.delete(id); },
       { error: (...args) => errors.push(args.map(String).join(" ")) },
     );
     await wait(0);
     return {
-      doc, win, metrics, requests, errors, replies, chrome, settings,
+      doc, win, metrics, requests, errors, replies, chrome, settings, stored,
       showMessage(message, value) { visibilityCallback([{ target: message, isIntersecting: value }]); },
+      holdDomPasses() {
+        heldDomPasses = new Map();
+        return () => {
+          const passes = heldDomPasses;
+          heldDomPasses = null;
+          passes.forEach((callback) => callback());
+        };
+      },
+      selectReplyLanguage(value) {
+        const select = doc.querySelector(".wst-reply-select");
+        select.value = value;
+        select.dispatchEvent(new win.Event("change", { bubbles: true }));
+      },
       changeSettings(patch) {
         Object.assign(settings, patch);
         storageListener({ openchatSettings: { newValue: { ...settings } } }, "local");
@@ -228,6 +257,25 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     assert(page.doc.querySelectorAll(".wst-message-action").length === 2, "Resume duplicated message buttons");
   });
 
+  await check("paused chat preserves existing translations and still accepts manual requests", async (page) => {
+    const first = page.addMessage("first");
+    await wait();
+    const pause = page.doc.querySelector(".wst-chat-toggle");
+    pause.click();
+    await wait(0);
+    assert(pause.textContent === "恢复自动翻译", "Pause label does not explain what was paused");
+    const next = page.addMessage("paused-manual");
+    await wait();
+    assert(page.requests.length === 1 && first.querySelector(".wst-translation-row"), "Pause changed completed translations or started another request");
+    next.querySelector(".wst-message-action").click();
+    const composer = page.doc.querySelector("[contenteditable]");
+    composer.textContent = "Manual draft";
+    page.doc.querySelector(".wst-compose-action").click();
+    await wait();
+    assert(next.querySelector(".wst-translation-row") && composer.textContent === "测试译文", "Pause prevented a manual translation");
+    assert(page.requests.length === 3, "Unexpected requests during manual translation while paused");
+  });
+
   await check("a replaced composer gets exactly one set of controls", async (page) => {
     const footer = page.doc.createElement("footer");
     footer.innerHTML = '<div contenteditable="true" role="textbox"></div>';
@@ -263,6 +311,18 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     await wait();
     assert(page.requests.length === 1, "Visible tab did not catch up");
   });
+
+  await check("removing messages in a hidden tab releases visibility targets", async (page) => {
+    const history = page.doc.createElement("section");
+    page.doc.querySelector("main").appendChild(history);
+    for (let i = 0; i < 60; i++) page.addMessage(`hidden-release${i}`, history);
+    await wait();
+    assert(page.metrics.observed === 60, "Fixture missed observation targets");
+    page.setHidden(true);
+    history.remove();
+    await wait(0);
+    assert(page.metrics.unobserved === 60, "Detached messages remain observed while hidden");
+  }, { settings: { autoTranslate: false } });
 
   await check("disable cancels queued scans and enable catches up", async (page) => {
     page.addMessage("disabled");
@@ -341,6 +401,147 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     assert(page.requests.length === 1, "Restoring a draft made another API request");
   });
 
+  await check("reply language is per chat and does not change incoming language", async (page) => {
+    const header = page.doc.querySelector("header");
+    const select = page.doc.querySelector(".wst-reply-select");
+    assert(select.value === "ru", "Previously saved reply language was not loaded");
+    page.selectReplyLanguage("de");
+    await wait(0);
+    const message = page.addMessage("fixed-language");
+    await wait();
+    const composer = page.doc.querySelector("[contenteditable]");
+    composer.textContent = "你好";
+    page.doc.querySelector(".wst-compose-action").click();
+    await wait(0);
+    assert(page.requests[0].items[0].source === "es" && page.requests[0].items[0].target === "zh-CN", "Reply selection changed the fixed incoming language");
+    assert(page.requests[1].items[0].target === "de", "Draft did not use the selected reply language");
+    message.remove();
+    header.dataset.id = "another@c.us";
+    await wait();
+    assert(select.value === "", "Another chat with the same name inherited the selection");
+    page.selectReplyLanguage("fr");
+    await wait(0);
+    header.dataset.id = "testchat@c.us";
+    await wait();
+    assert(select.value === "de", "Returning to a chat did not restore its own selection");
+    assert(page.stored.openchatReplyLanguages["chat:another@c.us"] === "fr", "Other chat's selection was overwritten");
+  }, { settings: { autoDetectIncoming: false, targetLang: "es" }, stored: { openchatReplyLanguages: { "chat:testchat@c.us": "ru" } } });
+
+  await check("an unidentified chat never persists a reply language under a contact name", async (page) => {
+    const header = page.doc.querySelector("header");
+    delete header.dataset.id;
+    await wait();
+    page.selectReplyLanguage("ru");
+    await wait(0);
+    assert(page.doc.querySelector(".wst-reply-select").value === "ru", "Unidentified chat cannot use the temporary selection");
+    assert(!page.stored.openchatReplyLanguages, "Contact label was used as a persistent identity");
+    header.querySelector("span").textContent = "Different contact";
+    await wait();
+    assert(page.doc.querySelector(".wst-reply-select").value === "", "Temporary selection leaked into a different chat");
+  });
+
+  await check("a new title with the old message ID does not persist a preference or send", async (page) => {
+    const header = page.doc.querySelector("header");
+    delete header.dataset.id;
+    const message = page.addMessage("old");
+    message.dataset.id = "false_testchat@c.us_old";
+    await wait();
+    assert(page.doc.querySelector(".wst-reply-select").value === "ru", "Message ID did not identify the original chat");
+    header.querySelector("span").textContent = "New contact";
+    await wait();
+    page.selectReplyLanguage("es");
+    await wait(0);
+    const composer = page.doc.querySelector("[contenteditable]");
+    composer.parentElement.insertAdjacentHTML("beforeend", '<button data-testid="send">Send</button>');
+    let sends = 0;
+    composer.parentElement.querySelector("button").addEventListener("click", () => sends++);
+    composer.textContent = "New draft";
+    composer.dispatchEvent(new page.win.KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true }));
+    await wait(250);
+    assert(page.requests[0]?.items[0].target === "es" && composer.textContent === "测试译文", "Temporary reply language did not prepare the draft");
+    assert(page.stored.openchatReplyLanguages["chat:testchat@c.us"] === "ru" && sends === 0, "Transition wrote to the old chat or sent");
+    message.dataset.id = "false_newchat@c.us_new";
+    await wait();
+    assert(page.doc.querySelector(".wst-reply-select").value === "de", "Correct new-chat identity did not restore its saved preference");
+  }, {
+    settings: { autoTranslate: false, sendAfterTranslate: true },
+    stored: { openchatReplyLanguages: { "chat:testchat@c.us": "ru", "chat:newchat@c.us": "de" } },
+  });
+
+  await check("changing reply language releases an old request and retranslates the original draft", async (page) => {
+    const composer = page.doc.querySelector("[contenteditable]");
+    const action = page.doc.querySelector(".wst-compose-action");
+    composer.textContent = "原始草稿";
+    action.click();
+    await wait(0);
+    page.selectReplyLanguage("es");
+    await wait(0);
+    action.click();
+    await wait(0);
+    assert(page.replies.length === 2, "Old reply request still blocks the composer");
+    page.replies.pop()();
+    await wait(0);
+    page.replies.shift()();
+    await wait(0);
+    assert(composer.textContent === "es:原始草稿", "Old-language response changed the completed draft");
+    assert(page.requests[1].items[0].target === "es", "New draft used the old language");
+    page.selectReplyLanguage("ru");
+    await wait(0);
+    action.click();
+    await wait(0);
+    assert(page.requests[2].items[0].text === "原始草稿", "A second language used the translated text as its source");
+    page.replies.shift()();
+  }, { delayed: true, translate: (item) => `${item.target}:${item.text}` });
+
+  await check("Alt+Enter ignores IME composition and only sends when opted in", async (page) => {
+    const composer = page.doc.querySelector("[contenteditable]");
+    const footer = composer.parentElement;
+    footer.insertAdjacentHTML("beforeend", '<button data-testid="send">Send</button>');
+    let sends = 0;
+    footer.querySelector("button").addEventListener("click", () => sends++);
+    const press = (isComposing) => composer.dispatchEvent(new page.win.KeyboardEvent("keydown", { key: "Enter", altKey: true, isComposing, bubbles: true }));
+    composer.textContent = "测试草稿";
+    press(true);
+    await wait(0);
+    assert(page.requests.length === 0, "Shortcut captured Enter while typing with an IME");
+    press(false);
+    await wait();
+    assert(page.requests.length === 1 && sends === 0, "Default shortcut did not prepare the draft without sending");
+    page.changeSettings({ sendAfterTranslate: true });
+    composer.textContent = "第二个草稿";
+    composer.dispatchEvent(new page.win.Event("input", { bubbles: true }));
+    press(false);
+    await wait(250);
+    assert(page.requests.length === 2 && sends === 1, "Opted-in shortcut did not use the current chat's send button");
+  });
+
+  await check("composition start cancels a pending draft before the first input event", async (page) => {
+    const composer = page.doc.querySelector("[contenteditable]");
+    composer.parentElement.insertAdjacentHTML("beforeend", '<button data-testid="send">Send</button>');
+    let sends = 0;
+    composer.parentElement.querySelector("button").addEventListener("click", () => sends++);
+    const press = () => composer.dispatchEvent(new page.win.KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true }));
+    const compose = (name) => composer.dispatchEvent(new page.win.CompositionEvent(name, { bubbles: true }));
+    composer.textContent = "原始草稿";
+    press();
+    await wait(0);
+    assert(page.replies.length === 1, "Missing pending reply");
+    compose("compositionstart");
+    page.replies.shift()();
+    press();
+    page.doc.querySelector(".wst-compose-action").click();
+    await wait(250);
+    assert(page.requests.length === 1 && composer.textContent === "原始草稿" && sends === 0, "Late response overwrote the IME draft or sent it");
+    compose("compositionend");
+    press();
+    await wait(0);
+    assert(page.replies.length === 1, "Shortcut did not recover after composition");
+    composer.addEventListener("change", () => compose("compositionstart"), { once: true });
+    page.replies.shift()();
+    await wait(250);
+    assert(composer.textContent === "测试译文" && sends === 0, "Composition begun after draft write still allowed sending");
+  }, { delayed: true, settings: { sendAfterTranslate: true } });
+
   await check("media-only bubble never translates its timestamp or stale plugin UI", async (page) => {
     const media = page.doc.createElement("div");
     media.className = "message-in";
@@ -390,6 +591,18 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     assert(page.requests.length === 1, "Unchanged caption translated repeatedly");
     assert(page.requests[0].items[0].text === "Original caption", "Caption input contains UI");
     assert(message.querySelectorAll(".wst-translation-row").length === 1, "Caption has duplicate translation rows");
+  }, { echo: true });
+
+  await check("message extraction keeps line breaks and excludes quotes and timestamps", async (page) => {
+    const message = page.addMessage("multiline");
+    message.innerHTML = '<div class="selectable-text"><div data-testid="quoted-message"><span class="selectable-text">Do not translate the quote</span></div>Price: 280 USD<br>Do not ship yet<span data-testid="msg-time">09:45</span></div>';
+    await wait();
+    const text = message.querySelector(".wst-translation-text");
+    assert(page.requests[0].items[0].text === "Price: 280 USD\nDo not ship yet", "The original line break or prose was lost");
+    if (stylesheet) assert(page.win.getComputedStyle(text).whiteSpace === "pre-wrap", "Rendered translation loses line breaks");
+    text.click();
+    await wait();
+    assert(text.isConnected, "Selecting translation text dismisses it");
   }, { echo: true });
 
   await check("videos, voice notes, files and QR bubbles have no translation controls", async (page) => {
@@ -446,6 +659,18 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     assert(page.requests[0].items[0].source === "es", "Fixed incoming source was ignored");
   }, { settings: { autoDetectIncoming: false, targetLang: "es" } });
 
+  await check("sent messages are translated only after an explicit click", async (page) => {
+    const message = page.addMessage("outgoing");
+    message.className = "message-out";
+    message.dataset.id = "true_testchat_outgoing";
+    message.querySelector(".selectable-text").textContent = "这款目前有货";
+    await wait();
+    assert(page.requests.length === 0, "Sent message triggered an automatic translation");
+    message.querySelector(".wst-message-action").click();
+    await wait();
+    assert(page.requests.length === 1 && message.querySelector(".wst-translation-row"), "Sent message cannot be translated on request");
+  });
+
   await check("draft reply language stays explicit while incoming language is automatic", async (page) => {
     const composer = page.doc.querySelector("[contenteditable]");
     composer.textContent = "您好，这款有货";
@@ -476,6 +701,27 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     await wait();
     assert(page.metrics.unobserved === 30, `Visibility targets retained: ${30 - page.metrics.unobserved}`);
     assert(page.requests.length === started, "Removed messages started new requests");
+  }, { delayed: true });
+
+  await check("reused data-id nodes stop being observed and leave the queue", async (page) => {
+    page.addMessage("in-flight1");
+    page.addMessage("in-flight2");
+    const attached = page.addMessage("reused-attached");
+    const group = page.doc.createElement("section");
+    page.doc.querySelector("main").appendChild(group);
+    const detached = page.addMessage("reused-detached", group);
+    for (const message of [attached, detached]) message.className = "";
+    await wait();
+    assert(page.requests.length === 2 && page.metrics.observed === 4, "Fixture did not fill both request slots");
+    attached.removeAttribute("data-id");
+    detached.dataset.id = "not-a-message";
+    group.remove();
+    await wait(0);
+    assert(page.metrics.unobserved === 2, "A mutated data-id target stayed observed");
+    assert(!attached.querySelector(".wst-message-action"), "Reused node kept its old translation control");
+    page.replies.splice(0).forEach((reply) => reply());
+    await wait();
+    assert(page.requests.length === 2, "Reused node still started a queued request");
   }, { delayed: true });
 
   await check("a large history uses native visibility and only translates nearby messages", async (page) => {
@@ -586,6 +832,15 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
   await check("queue overflow is deferred and eventually translates every visible message", async (page) => {
     for (let i = 0; i < 80; i++) page.addMessage(`overflow${i}`);
     await wait();
+    const releaseRefill = page.holdDomPasses();
+    for (let turn = 0; turn < 80 && page.replies.length; turn++) {
+      assert(page.replies.length <= 2, "More than two automatic requests in flight");
+      page.replies.splice(0).forEach((reply) => reply());
+      await wait(10);
+    }
+    await wait(100);
+    assert(page.requests.length === 32 && !page.replies.length, "Initial queue must hold exactly 32 messages before refill");
+    releaseRefill();
     for (let turn = 0; turn < 120 && page.requests.length < 80; turn++) {
       assert(page.replies.length <= 2, `Too many concurrent requests: ${page.replies.length}`);
       page.replies.splice(0).forEach((reply) => reply());

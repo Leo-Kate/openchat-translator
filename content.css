@@ -19,7 +19,10 @@
 
 .wst-translation-text {
   flex: 1;
+  min-width: 0;
   overflow-wrap: anywhere;
+  user-select: text;
+  white-space: pre-wrap;
 }
 
 .wst-translation-label {
@@ -76,50 +79,45 @@
 [data-wst-message]:hover .wst-message-action,
 .wst-message-action:focus-visible { opacity: 1; transform: translateY(0); }
 
-.wst-compose-action {
-  animation: wst-enter 160ms ease-out both;
-  align-items: center;
-  background: #2563eb;
-  border: 0;
-  border-radius: 999px;
-  box-shadow: 0 3px 10px rgba(37, 99, 235, .28);
-  color: #fff;
+.wst-compose-action,
+.wst-chat-toggle,
+.wst-reply-select {
+  border: 1px solid transparent;
+  border-radius: 6px;
   cursor: pointer;
-  display: inline-flex;
-  font: 700 11px/1 system-ui, sans-serif;
-  height: 28px;
-  justify-content: center;
-  position: static;
-  transition: transform 140ms ease, box-shadow 140ms ease, opacity 140ms ease;
-  min-width: 42px;
-  padding: 0 8px;
-  z-index: 5;
-}
-
-.wst-compose-action:hover { box-shadow: 0 5px 14px rgba(37, 99, 235, .38); transform: scale(1.07); }
-.wst-compose-action[disabled] { cursor: wait; opacity: .55; transform: scale(.96); }
-
-.wst-chat-toggle {
-  animation: wst-enter 160ms ease-out both;
-  background: rgba(255, 255, 255, .94);
-  border: 1px solid rgba(37, 99, 235, .2);
-  border-radius: 999px;
-  color: #2563eb;
-  cursor: pointer;
-  font: 600 10px/1 system-ui, sans-serif;
+  font: 600 11px/1.2 system-ui, sans-serif;
   min-height: 28px;
-  padding: 0 9px;
-  position: static;
-  transition: background 140ms ease, color 140ms ease, transform 140ms ease;
-  z-index: 5;
+  padding: 0 8px;
+  white-space: nowrap;
 }
 
-.wst-chat-toggle:hover { background: #eff6ff; transform: translateY(-1px); }
-.wst-chat-toggle[data-muted="true"] { background: #fff7ed; border-color: #fed7aa; color: #c2410c; }
+.wst-compose-action { background: #2563eb; color: #fff; }
+.wst-compose-action:hover:not(:disabled) { background: #1d4ed8; }
+
+.wst-chat-toggle,
+.wst-reply-select {
+  background: var(--panel-background, #fff);
+  border-color: color-mix(in srgb, currentColor 26%, transparent);
+  color: inherit;
+}
+
+.wst-chat-toggle:hover:not(:disabled) { border-color: currentColor; }
+.wst-chat-toggle[data-muted="true"] { background: #eff6ff; border-color: #93c5fd; color: #1e40af; }
+.wst-compose-tools :is(button, select):disabled { cursor: default; opacity: .65; }
+.wst-compose-tools :is(button, select):focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
+
+.wst-reply-language {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
+  font: 600 11px/1.2 system-ui, sans-serif;
+  gap: 4px;
+}
+
+.wst-reply-select { max-width: 96px; padding: 0 4px; }
 
 .wst-compose-tools {
   align-items: center;
-  animation: wst-enter 160ms ease-out both;
   background: var(--panel-background, #fff);
   box-sizing: border-box;
   color: var(--primary, #0f172a);
@@ -129,28 +127,20 @@
   gap: 6px;
   justify-content: flex-start;
   min-height: 34px;
-  padding: 3px 12px;
-  position: relative;
-  transition: opacity 140ms ease, transform 140ms ease;
+  padding: 3px 8px;
   width: 100%;
 }
 
 .wst-compose-tools > button { flex: 0 0 auto; }
-.wst-compose-tools > button:active { transform: scale(.96); }
 html[data-openchat-translator="off"] :is(.wst-compose-tools, .wst-message-action, .wst-translation-row) { display: none; }
 
 .wst-compose-status {
   animation: wst-enter 160ms ease-out both;
-  background: rgba(15, 23, 42, .82);
-  border-radius: 6px;
-  color: #fff;
-  font: 10px/1.2 system-ui, sans-serif;
-  max-width: 220px;
-  padding: 5px 7px;
-  position: static;
+  font: 11px/1.3 system-ui, sans-serif;
+  overflow-wrap: anywhere;
 }
 
-.wst-compose-status[data-error="true"] { background: #b42318; }
+.wst-compose-status[data-error="true"] { background: #fff1f2; border-radius: 4px; color: #9f1239; padding: 3px 5px; }
 
 .wst-reload-notice {
   align-items: center;

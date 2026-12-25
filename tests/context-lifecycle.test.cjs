@@ -35,6 +35,8 @@ function fixture(options = {}) {
     get nextElementSibling() {
       return this.parentElement?.children[this.parentElement.children.indexOf(this) + 1] || null;
     }
+    get firstElementChild() { return this.children[0] || null; }
+    get isConnected() { return this === body || Boolean(this.parentElement?.isConnected); }
     remove() {
       if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((node) => node !== this);
       this.parentElement = null;
@@ -44,7 +46,7 @@ function fixture(options = {}) {
     cloneNode() { return { textContent: this.textContent || this.innerText, querySelectorAll: () => [] }; }
     addEventListener(name, listener) { this.events[name] = listener; }
     closest(selector) { return selector === "footer" && this === composer ? footer : null; }
-    matches() { return false; }
+    matches(selector) { return this.classList.contains("message-in") && selector.includes("div.message-in"); }
     querySelectorAll(selector) {
       return this.children.flatMap((child) => [child, ...child.querySelectorAll(selector)]).filter((node) => {
         return selector.split(",").some((part) => node.classList.contains(part.trim().replace(/^:scope > /, "").slice(1)));
@@ -64,6 +66,7 @@ function fixture(options = {}) {
   const messages = [];
   if (options.message) {
     const message = new Element();
+    message.className = "message-in";
     message.attributes["data-id"] = "false_testchat_message1";
     const text = new Element();
     text.innerText = "Hello";
@@ -184,7 +187,8 @@ test("a valid context initializes translation controls", async () => {
   await page.ready();
   assert.equal(page.document.documentElement.dataset.openchatTranslator, "on");
   assert.equal(page.find(".wst-compose-action").textContent, "翻译草稿");
-  assert.equal(page.find(".wst-chat-toggle").textContent, "暂停翻译");
+  assert.equal(page.find(".wst-chat-toggle").textContent, "暂停自动翻译");
+  assert.equal(page.find(".wst-reply-select").firstElementChild.textContent, "默认 · 英语");
   assert.equal(page.observed, true);
   assert.equal(page.intervals.size, 1);
   assert.deepEqual(page.errors, []);
@@ -292,11 +296,11 @@ test("failed persistence leaves pause state unchanged and can be retried", async
   await page.ready();
   const button = page.find(".wst-chat-toggle");
   await button.events.click();
-  assert.equal(button.textContent, "暂停翻译");
+  assert.equal(button.textContent, "暂停自动翻译");
   assert.equal(page.find(".wst-compose-status").dataset.error, "true");
   fails = false;
   await button.events.click();
-  assert.equal(button.textContent, "恢复翻译");
+  assert.equal(button.textContent, "恢复自动翻译");
   assert.equal(page.storedMuted.length, 1);
 });
 
