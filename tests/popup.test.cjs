@@ -17,7 +17,7 @@ function element(type) {
   };
 }
 
-async function fixture(initial = {}) {
+async function fixture(initial = {}, preview = {}) {
   const elements = Object.fromEntries([...html.matchAll(/<\w+([^>]*?) id="([^"]+)"([^>]*)>/g)].map(([, before, id, after]) => [
     id, element((before + after).match(/ type="([^"]+)"/)?.[1]),
   ]));
@@ -31,7 +31,7 @@ async function fixture(initial = {}) {
         async get() { return { openchatSettings: stored }; },
         async set({ openchatSettings }) { stored = structuredClone(openchatSettings); },
       } },
-      runtime: { sendMessage(_message, callback) { callback({ ok: true }); } },
+      runtime: { sendMessage(message, callback) { callback(message.type === "testProvider" ? preview : { ok: true }); } },
       tabs: { async query() { return []; } },
     },
   });
@@ -47,6 +47,15 @@ async function fixture(initial = {}) {
     },
   };
 }
+
+test("preview reports service time without saving or changing the selected language", async () => {
+  const { elements, saved } = await fixture({}, { ok: true, elapsedMs: 1563, original: "请稍等", translated: "One moment, please." });
+  elements.targetLang.value = "en-GB";
+  await elements.testProvider.listeners.click();
+  assert.match(elements.status.textContent, /引擎耗时 1\.56 秒\n示例：请稍等\n译文：One moment, please\./);
+  assert.equal(elements.testProvider.disabled, false);
+  assert.deepEqual(saved(), {});
+});
 
 test("AI controls follow the selected engine and preserve the settings across switches", async () => {
   const popup = await fixture();

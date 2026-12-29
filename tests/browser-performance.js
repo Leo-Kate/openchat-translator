@@ -911,6 +911,8 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
   await check("reused data-id nodes stop being observed and leave the queue", async (page) => {
     page.addMessage("in-flight1");
     page.addMessage("in-flight2");
+    await wait();
+    assert(page.replies.length === 2, "Both slots must be busy before queuing reusable nodes");
     const attached = page.addMessage("reused-attached");
     const group = page.doc.createElement("section");
     page.doc.querySelector("main").appendChild(group);
@@ -1078,6 +1080,128 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     assert(page.requests.length === started, "Disabled extension started its queued API requests");
     assert(!page.doc.querySelector(".wst-translation-row"), "Disabled extension rendered a late automatic translation");
   }, { delayed: true });
+
+  await check("drafts bypass both occupied automatic slots and remain unsent", async (page) => {
+    page.addMessage("slow-first");
+    page.addMessage("slow-second");
+    await wait();
+    assert(page.replies.length === 2, "Fixture did not fill both automatic slots");
+    const composer = page.doc.querySelector("[contenteditable]");
+    composer.parentElement.insertAdjacentHTML("beforeend", '<button data-testid="send">Send</button>');
+    let sends = 0;
+    page.doc.querySelector("[data-testid=send]").addEventListener("click", () => sends++);
+    composer.textContent = "先别发货";
+    page.doc.querySelector(".wst-compose-action").click();
+    await wait(0);
+    assert(page.requests[2]?.items[0].text === "先别发货", "Draft waited for the automatic queue");
+    page.replies.pop()();
+    await wait();
+    assert(page.replies.length === 2 && composer.textContent === "测试译文" && !sends, "Draft did not complete independently");
+  }, { delayed: true, settings: { sendAfterTranslate: true } });
+
+  await check("an already visible message starts when its header catches up", async (page) => {
+    const next = page.addMessage("next-chat");
+    next.dataset.id = "false_nextchat@c.us_next-chat";
+    await wait();
+    assert(!page.requests.length, "Another chat's message started under the previous header");
+    const header = page.doc.querySelector("header");
+    header.dataset.id = "nextchat@c.us";
+    header.querySelector("span").textContent = "Next contact";
+    await wait();
+    assert(page.requests.length === 1 && next.querySelector(".wst-translation-row"), "Missed a message when only the header changed");
+  }, { pane: true });
+
+  await check("a title change cannot unmute old bubbles while waiting for a new chat ID", async (page) => {
+    const header = page.doc.querySelector("header");
+    delete header.dataset.id;
+    const old = page.addMessage("paused");
+    await wait();
+    header.querySelector("span").textContent = "Next contact";
+    const stale = page.addMessage("stale");
+    const next = page.addMessage("next-chat");
+    next.dataset.id = "false_nextchat@c.us_next-chat";
+    await wait();
+    assert(!page.requests.length, "Sent text during the title/ID handoff");
+    old.remove();
+    stale.remove();
+    await wait();
+    assert(page.requests.length === 1 && next.querySelector(".wst-translation-row"), "New chat did not resume");
+  }, { pane: true, stored: { openchatMutedChats: ["chat:testchat@c.us"] } });
+
+  await check("remounting the same pending bubble keeps its in-flight translation", async (page) => {
+    const first = page.addMessage("remount");
+    page.addMessage("busy");
+    await wait();
+    first.remove();
+    const replacement = page.addMessage("remount");
+    await wait();
+    assert(page.replies.length === 2, "Remount started a duplicate translation");
+    page.replies.splice(0).forEach((reply) => reply());
+    await wait();
+    assert(replacement.querySelector(".wst-translation-row") && page.requests.length === 2,
+      "Replacement bubble lost the response or triggered another request");
+  }, { pane: true, delayed: true });
+
+  await check("new visible messages pass a full history queue and older visible work still completes", async (page) => {
+    page.addMessage("slow-first");
+    page.addMessage("slow-second");
+    await wait();
+    assert(page.replies.length === 2, "Fixture did not fill both automatic slots");
+
+    const history = Array.from({ length: 40 }, (_, i) => page.addMessage(`waiting${i}`));
+    const scrolledAway = page.addMessage("scrolled-away");
+    await wait();
+    const latest = page.addMessage("latest");
+    await wait();
+    page.showMessage(scrolledAway, false);
+    assert(page.requests.length === 2, "Backlog or new arrivals exceeded the automatic request limit");
+
+    page.replies.shift()();
+    await wait(30);
+    assert(page.requests[2]?.items[0].text === "Hello latest", "The newest visible message waited behind the full history queue");
+    page.replies.shift()();
+    await wait(30);
+    assert(page.requests[3]?.items[0].text === "Hello waiting0", "Latest arrivals displaced all of the earlier visible work");
+
+    for (let turn = 0; turn < 80 && page.requests.length < 43; turn++) {
+      assert(page.replies.length <= 2, "More than two automatic requests in flight");
+      page.replies.splice(0).forEach((reply) => reply());
+      await wait(10);
+    }
+    page.replies.splice(0).forEach((reply) => reply());
+    await wait();
+    const sent = page.requests.map((request) => request.items[0].text);
+    assert(sent.length === 43 && new Set(sent).size === 43, "Visible work was skipped or requested multiple times");
+    assert(latest.querySelector(".wst-translation-row") && history.every((message) => message.querySelector(".wst-translation-row")),
+      "Refill did not render every visible translation");
+    assert(!sent.includes("Hello scrolled-away"), "An offscreen queued message was still requested");
+  }, { delayed: true });
+
+  await check("the next free automatic slot serves the new chat and rejects stale bubbles", async (page) => {
+    const first = page.addMessage("old-first");
+    const second = page.addMessage("old-second");
+    const queued = page.addMessage("old-queued");
+    await wait();
+    assert(page.replies.length === 2, "Fixture did not fill both automatic slots");
+
+    const header = page.doc.querySelector("header");
+    header.dataset.id = "nextchat@c.us";
+    header.querySelector("span").textContent = "Next contact";
+    const stale = page.addMessage("stale-bubble");
+    const latest = page.addMessage("new-chat");
+    latest.dataset.id = "false_nextchat@c.us_new-chat";
+    await wait();
+    assert(page.requests.length === 2, "Changing chat exceeded the two in-flight requests");
+
+    page.replies.shift()();
+    await wait(30);
+    assert(page.requests[2]?.items[0].text === "Hello new-chat", "First free slot still served the previous chat");
+    page.replies.splice(0).forEach((reply) => reply());
+    await wait();
+    assert(page.requests.length === 3 && latest.querySelector(".wst-translation-row"), "Old-chat work blocked the new translation");
+    assert([first, second, queued, stale].every((message) => !message.querySelector(".wst-translation-row")),
+      "A stale response rendered after changing chat");
+  }, { delayed: true, pane: true });
 
   await check("queue overflow is deferred and eventually translates every visible message", async (page) => {
     for (let i = 0; i < 80; i++) page.addMessage(`overflow${i}`);

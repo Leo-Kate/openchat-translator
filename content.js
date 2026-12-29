@@ -14,6 +14,7 @@
     activeChatKey: "",
     activeChatLabel: "当前对话",
     activeChatStable: false,
+    chatTransition: false,
     lastStableChat: null,
     staleBubbleId: "",
     chatRevision: 0,
@@ -32,6 +33,9 @@
     autoActive: 0,
     autoTimer: null,
     autoOverflow: false,
+    autoRefillTimer: null,
+    autoNewest: null,
+    autoPreferNewest: true,
     toolbar: null,
     observedMessages: new WeakSet(),
     visibleMessages: new Set(),
@@ -300,12 +304,14 @@
       if (composer && !state.boundComposers.has(composer)) state.staleBubbleId = bubbleId;
     }
     if (headerId || (bubbleId && bubbleId !== state.staleBubbleId)) state.staleBubbleId = "";
-    const stable = Boolean(identity && !state.staleBubbleId && !(previous?.key === identity && previous.label !== label));
-    return { key: stable ? identity : title ? "chat:" + normalizeChatKey(title) : "", label, stable, headerId };
+    const transitioning = Boolean(state.staleBubbleId || (previous?.key === identity && previous.label !== label));
+    const stable = Boolean(identity && !transitioning);
+    return { key: stable ? identity : title ? "chat:" + normalizeChatKey(title) : "", label, stable, headerId, transitioning };
   }
 
   function isCurrentChat(chat) {
-    return chat.key === state.activeChatKey && chat.label === state.activeChatLabel && chat.stable === state.activeChatStable;
+    return chat.key === state.activeChatKey && chat.label === state.activeChatLabel &&
+      chat.stable === state.activeChatStable && chat.transitioning === state.chatTransition;
   }
 
   function currentChatMuted() {
@@ -331,7 +337,7 @@
     if (toggle.textContent !== pauseLabel) toggle.textContent = pauseLabel;
     if (toggle.dataset.muted !== paused) toggle.dataset.muted = paused;
     toggle.title = `${pauseLabel}（仅当前对话）`;
-    toggle.disabled = !state.activeChatKey || state.pauseSaving;
+    toggle.disabled = !state.activeChatKey || state.chatTransition || state.pauseSaving;
 
     const action = toolbar.querySelector(".wst-compose-action");
     const restore = state.composerDraft?.target === replyLanguage();
@@ -355,6 +361,7 @@
     state.activeChatKey = next.key;
     state.activeChatLabel = next.label;
     state.activeChatStable = next.stable;
+    state.chatTransition = next.transitioning;
     if (next.stable) state.lastStableChat = next;
     state.chatRevision++;
     state.temporaryReplyLanguage = "";
@@ -363,6 +370,8 @@
     cancelAutomaticTranslations();
     clearComposerStatus(state.toolbar);
     updateControls();
+    // A bubble may have entered the viewport before the new header appeared.
+    if (!next.transitioning && state.settings?.autoTranslate && !currentChatMuted()) revisitVisibleMessages();
     return next;
   }
 
@@ -552,6 +561,22 @@
       : { source: autoDetectIncoming === false ? (targetLang || "auto") : "auto", target: user };
   }
 
+  function messageTranslationKey(id, text, source, target, epoch = state.translationEpoch) {
+    return `${epoch}|${state.chatRevision}|${id}|${text}|${source}|${target}`;
+  }
+
+  function joinPendingMessage(key, message, force = false) {
+    const request = state.pending.get(key);
+    if (!request) return false;
+    if (force) request.manual = true;
+    // A virtualized list can remount the same message while its request is in flight.
+    // Never transfer a result using only a timestamp or identical text.
+    if (!request.message.isConnected && message.dataset.id && message.dataset.id === request.message.dataset.id) {
+      request.message = message;
+    }
+    return true;
+  }
+
   async function translateMessage(message, force = false) {
     let key = "";
     let ownsPending = false;
@@ -575,12 +600,10 @@
       if (!force && previous?.id === id && previous.source === sourceText && previous.target === target && previous.sourceLanguage === source && previous.engine === settings.engine) return;
       const failed = state.failures.get(message);
       if (!force && failed?.text === sourceText && failed.engine === settings.engine && Date.now() - failed.at < 30000) return;
-      key = `${force && currentChatMuted() ? "manual" : epoch}|${chatRevision}|${id}|${sourceText}|${source}|${target}`;
-      if (state.pending.has(key)) {
-        if (force) state.pending.set(key, true);
-        return;
-      }
-      state.pending.set(key, force);
+      key = messageTranslationKey(id, sourceText, source, target, force && currentChatMuted() ? "manual" : epoch);
+      if (joinPendingMessage(key, message, force)) return;
+      const request = { message, manual: force };
+      state.pending.set(key, request);
       ownsPending = true;
       const result = await send({ type: "translate", items: [{
         text: sourceText,
@@ -590,6 +613,7 @@
         context: translationContext(message),
         role: isOutgoing(message) ? "me" : "customer",
       }] });
+      message = request.message;
       if (state.contextInvalidated || state.settings !== settings || message.isConnected === false || state.chatRevision !== chatRevision) return;
       if (!force && (state.translationEpoch !== epoch || currentChatMuted())) return;
       if (!message.matches(messageSelector) || !isCurrentChat(readActiveChat())) return;
@@ -603,7 +627,7 @@
         state.scanned.set(message, { id, source: text, target, sourceLanguage: source, engine: settings.engine, qualityRevision: state.qualityRevision });
       } else {
         state.failures.set(message, { text: sourceText, engine: settings.engine, at: Date.now() });
-        if (state.pending.get(key)) showMessageError(message, anchor, "翻译失败，点 T 重试或检查引擎设置");
+        if (request.manual) showMessageError(message, anchor, "翻译失败，点 T 重试或检查引擎设置");
       }
     } catch (error) {
       if (isContextInvalidated(error) || !extensionContextAvailable()) markContextInvalidated();
@@ -616,63 +640,100 @@
   function cancelAutomaticTranslations() {
     state.translationEpoch++;
     state.autoQueue.clear();
+    state.autoNewest = null;
+    state.autoPreferNewest = true;
     state.autoOverflow = false;
     clearTimeout(state.autoTimer);
     state.autoTimer = null;
+    clearTimeout(state.autoRefillTimer);
+    state.autoRefillTimer = null;
+  }
+
+  function newestQueuedMessage() {
+    if (!state.autoQueue.has(state.autoNewest)) {
+      state.autoNewest = null;
+      for (const message of state.autoQueue) {
+        if (!state.autoNewest || (state.autoNewest.compareDocumentPosition(message) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+          state.autoNewest = message;
+        }
+      }
+    }
+    return state.autoNewest;
+  }
+
+  function dequeueAutomaticMessage(message) {
+    state.autoQueue.delete(message);
+    if (state.autoNewest === message) state.autoNewest = null;
+  }
+
+  function matchesAutomaticChat(message) {
+    if (state.chatTransition) return false;
+    const chatId = messageChatId(message);
+    return !chatId || "chat:" + normalizeChatKey(chatId) === state.activeChatKey;
+  }
+
+  function revisitVisibleMessages() {
+    const candidates = visibilityObserver ? state.visibleMessages : document.querySelectorAll("[data-wst-message='true']");
+    for (const message of candidates) decorateMessage(message);
   }
 
   function pumpAutomaticTranslations() {
-    if (state.autoTimer !== null || state.autoActive >= MAX_AUTO_ACTIVE ||
-        !state.settings?.enabled || !state.settings.autoTranslate || state.contextInvalidated || document.hidden || currentChatMuted()) return;
-    if (!state.autoQueue.size) {
-      if (state.autoOverflow && state.autoActive === 0) {
-        // Refill only from nearby messages after the bounded queue drains.
-        state.autoTimer = setTimeout(() => {
-          state.autoTimer = null;
-          state.autoOverflow = false;
-          if (!state.settings?.enabled || !state.settings.autoTranslate || document.hidden || currentChatMuted()) return;
-          const candidates = visibilityObserver ? state.visibleMessages : document.querySelectorAll("[data-wst-message='true']");
-          for (const message of candidates) decorateMessage(message);
-        }, 80);
-      }
-      return;
+    if (!state.settings?.enabled || !state.settings.autoTranslate || state.contextInvalidated || document.hidden || currentChatMuted()) return;
+    if (state.autoOverflow && state.autoQueue.size <= MAX_AUTO_QUEUE / 2 && state.autoRefillTimer === null) {
+      // Refill nearby history independently so a new arrival never waits for this timer.
+      state.autoRefillTimer = setTimeout(() => {
+        state.autoRefillTimer = null;
+        if (!state.autoOverflow || state.autoQueue.size > MAX_AUTO_QUEUE / 2 || !isCurrentChat(readActiveChat())) return;
+        state.autoOverflow = false;
+        revisitVisibleMessages();
+      }, 80);
     }
+    if (state.autoTimer !== null || state.autoActive >= MAX_AUTO_ACTIVE || !state.autoQueue.size) return;
     // Yield between small groups, and never flood a slow provider with all of
     // the mounted conversation at once. Manual translation remains immediate.
     state.autoTimer = setTimeout(() => {
       state.autoTimer = null;
-      if (!state.settings?.enabled || !state.settings.autoTranslate || state.contextInvalidated || document.hidden || currentChatMuted()) return;
+      if (!state.settings?.enabled || !state.settings.autoTranslate || state.contextInvalidated || document.hidden || currentChatMuted() ||
+          !isCurrentChat(readActiveChat())) return;
       while (state.autoActive < MAX_AUTO_ACTIVE && state.autoQueue.size) {
-        const message = state.autoQueue.values().next().value;
-        state.autoQueue.delete(message);
+        const prioritize = state.autoQueue.size > MAX_AUTO_ACTIVE;
+        const message = prioritize && state.autoPreferNewest ? newestQueuedMessage() : state.autoQueue.values().next().value;
+        dequeueAutomaticMessage(message);
         if (!message.isConnected || !message.matches(messageSelector)) {
           releaseMessage(message);
           continue;
         }
-        if (visibilityObserver && !state.visibleMessages.has(message)) continue;
+        if ((visibilityObserver && !state.visibleMessages.has(message)) || isOutgoing(message) || !matchesAutomaticChat(message)) continue;
+        if (prioritize) state.autoPreferNewest = !state.autoPreferNewest;
         state.autoActive++;
         translateMessage(message).finally(() => {
           state.autoActive--;
           pumpAutomaticTranslations();
         });
       }
+      pumpAutomaticTranslations();
     }, 0);
   }
 
   function queueAutomaticTranslation(message, text) {
     if (isOutgoing(message) || document.hidden || currentChatMuted() || (visibilityObserver && !state.visibleMessages.has(message))) return;
     const languages = messageLanguages(message);
-    if (!languages || text.length > 5000 || state.autoQueue.has(message)) return;
+    if (!languages || text.length > 5000 || state.autoQueue.has(message) || !matchesAutomaticChat(message)) return;
     const { source, target } = languages;
     const previous = state.scanned.get(message);
     if (previous?.source === text && previous.sourceLanguage === source && previous.target === target && previous.engine === state.settings.engine) return;
     const failed = state.failures.get(message);
     if (failed?.text === text && failed.engine === state.settings.engine && Date.now() - failed.at < 30000) return;
+    if (joinPendingMessage(messageTranslationKey(messageId(message, text), text, source, target), message)) return;
+    const newest = newestQueuedMessage();
+    const isNewest = !newest || Boolean(newest.compareDocumentPosition(message) & Node.DOCUMENT_POSITION_FOLLOWING);
     if (state.autoQueue.size >= MAX_AUTO_QUEUE) {
       state.autoOverflow = true;
-      return;
+      if (!isNewest) return;
+      dequeueAutomaticMessage(newest);
     }
     state.autoQueue.add(message);
+    if (isNewest) state.autoNewest = message;
     pumpAutomaticTranslations();
   }
 
@@ -721,18 +782,21 @@
   // entire mounted history. Offscreen and removed nodes leave the visible set.
   const visibilityObserver = typeof IntersectionObserver === "function" ? new IntersectionObserver((entries) => {
     if (!state.settings?.enabled || state.contextInvalidated) return;
+    const entered = [];
     for (const entry of entries) {
       if (!state.observedMessages.has(entry.target)) continue;
       if (!entry.target.isConnected || !entry.target.matches(messageSelector)) {
         releaseMessage(entry.target);
       } else if (entry.isIntersecting) {
         state.visibleMessages.add(entry.target);
-        if (!document.hidden) decorateMessage(entry.target);
+        entered.push(entry.target);
       } else {
         state.visibleMessages.delete(entry.target);
-        state.autoQueue.delete(entry.target);
+        dequeueAutomaticMessage(entry.target);
       }
     }
+    if (!document.hidden) entered.forEach(decorateMessage);
+    pumpAutomaticTranslations();
   }, { rootMargin: "160px 0px" }) : null;
 
   function watchMessage(message) {
@@ -747,14 +811,14 @@
   function releaseMessage(message) {
     if (state.observedMessages.delete(message)) visibilityObserver?.unobserve(message);
     state.visibleMessages.delete(message);
-    state.autoQueue.delete(message);
+    dequeueAutomaticMessage(message);
   }
 
   function clearMessageDecoration(message) {
     message.querySelectorAll(".wst-translation-row, .wst-message-action").forEach((node) => node.remove());
     delete message.dataset.wstMessage;
     state.scanned.delete(message);
-    state.autoQueue.delete(message);
+    dequeueAutomaticMessage(message);
   }
 
   function releaseMessages(root) {

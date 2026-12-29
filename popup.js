@@ -198,7 +198,8 @@ async function testProvider() {
       sample: { target: draft.targetLang, watchTerms: draft.watchTerms, translationGuidance: draft.translationGuidance },
     });
     if (!result.ok) throw new Error(result.error || "引擎测试失败");
-    showStatus(`示例：${result.original}\n译文：${result.translated}`, false, true);
+    const timing = Number.isFinite(result.elapsedMs) ? `引擎耗时 ${(result.elapsedMs / 1000).toFixed(2)} 秒\n` : "";
+    showStatus(`${timing}示例：${result.original}\n译文：${result.translated}`, false, true);
   } catch (error) {
     showStatus(error.message || "引擎测试失败", true);
   } finally {
@@ -229,7 +230,7 @@ async function init() {
   const stored = await chrome.storage.local.get("openchatSettings");
   render(stored.openchatSettings || {});
   const stats = await send({ type: "cacheStats" });
-  $("cacheStats").textContent = `缓存 ${stats?.size || 0}`;
+  $("cacheStats").textContent = `缓存 ${(stats?.size || 0) + (stats?.temporary || 0)}`;
 }
 
 $("save").addEventListener("click", save);

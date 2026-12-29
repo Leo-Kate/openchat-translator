@@ -16,7 +16,7 @@ function fixture(options = {}) {
   const requests = [];
   const stored = { openchatSettings: options.settings || {}, ...options.stored };
   const context = vm.createContext({
-    URL, URLSearchParams, AbortController, setTimeout, clearTimeout,
+    URL, URLSearchParams, AbortController, setTimeout: options.timer || setTimeout, clearTimeout,
     chrome: {
       runtime: {
         onMessage: { addListener(value) { listener = value; } },
@@ -36,7 +36,7 @@ function fixture(options = {}) {
       const request = { url: new URL(url), init };
       requests.push(request);
       const payload = await (options.respond || (() => google("测试译文")))(request);
-      if (payload.httpStatus) return { ok: false, status: payload.httpStatus, headers: { get() { return "30"; } }, async text() { return ""; } };
+      if (payload.httpStatus) return { ok: false, status: payload.httpStatus, headers: { get() { return "30"; } }, async text() { return JSON.stringify(payload); } };
       return { ok: true, async text() { return JSON.stringify(payload); } };
     },
   });
@@ -89,9 +89,11 @@ test("sample preview uses only the selected engine, locale and unsaved terminolo
   const page = fixture({ respond: () => completion("No lo envíe todavía. ¿Podría revisar la corona otra vez?") });
   const preview = await page.send(request);
   assert.equal(preview.original, "先别发货，能再检查一下表冠吗？");
+  assert.ok(Number.isInteger(preview.elapsedMs) && preview.elapsedMs >= 0);
   assert.match(preview.translated, /No lo envíe/);
   const [directive, input] = JSON.parse(page.requests[0].init.body).messages;
   assert.match(directive.content, /Spanish \(Mexico\)/);
+  assert.match(directive.content, /tú\/usted/);
   assert.match(directive.content, /crown = 表冠/);
   assert.deepEqual(JSON.parse(input.content), { context: [], glossary: "formal", message: preview.original });
   const unavailable = fixture({ respond: () => ({ httpStatus: 503 }) });
@@ -113,6 +115,29 @@ test("AI history masks references and public settings omit private guidance", as
   const input = JSON.parse(page.requests[0].init.body).messages[1].content;
   assert.deepEqual(JSON.parse(input).context, [{ speaker: "customer", text: "See […] for […] or […]" }]);
   assert.doesNotMatch(JSON.stringify(await page.send({ type: "getSettings" })), /fake-key|private glossary/);
+});
+
+test("short Grok 4.6 translations request a direct answer and tolerate incompatible relays", async () => {
+  const settings = { engine: "relay", allowFallback: false, apiSettings: {
+    relay: { apiKey: "test-key", baseUrl: "https://relay.example/v1", model: "grok-4.6" },
+  } };
+  const page = fixture({ settings, respond: ({ init }) => JSON.parse(init.body).reasoning_effort
+    ? { httpStatus: 400, error: { message: "Unknown parameter: reasoning_effort" } }
+    : completion("Please wait.") });
+  const item = { text: "请稍等", source: "zh-CN", target: "en", role: "me" };
+  assert.equal((await page.translate([item])).translations[0], "Please wait.");
+  const [fast, plain] = page.requests.map(({ init }) => JSON.parse(init.body));
+  assert.deepEqual(fast, { ...plain, reasoning_effort: "low" });
+  await page.translate([{ ...item, text: "请稍等一下" }]);
+  await page.translate([{ ...item, text: "长".repeat(161) }]);
+  settings.apiSettings.relay.model = "different-model";
+  await page.translate([item]);
+  assert.equal(page.requests.length, 5);
+  assert.ok(page.requests.slice(2).every(({ init }) => !("reasoning_effort" in JSON.parse(init.body))));
+  settings.apiSettings.relay.model = "grok-4.6";
+  const denied = fixture({ settings, respond: () => ({ httpStatus: 401, message: "No access" }) });
+  assert.equal((await denied.translate([item])).ok, false);
+  assert.equal(denied.requests.length, 1);
 });
 
 test("all AI providers receive the selected locale and the current speaker", async () => {
@@ -214,12 +239,44 @@ test("different histories do not share in-flight work and only context-free resu
   replies.get("Private first history")(completion("First contextual result"));
   assert.equal((await first).translations?.[0], "First contextual result");
   assert.equal((await second).translations?.[0], "Second contextual result");
+  assert.equal((await translateWithHistory("Private first history")).translations[0], "First contextual result");
+  assert.equal(page.requests.length, 3);
   page.stored.openchatSettings.translationGuidance = "Private custom glossary";
   assert.equal((await page.translate([item])).translations?.[0], "Guidance only result");
+  assert.equal((await page.translate([item])).translations?.[0], "Guidance only result");
+  assert.equal(page.requests.length, 4);
+  assert.equal((await page.send({ type: "cacheStats" })).temporary, 3);
   assert.equal((await page.send({ type: "cacheStats" })).size, 1);
   const persisted = await page.cacheSaved;
   assert.deepEqual(Object.values(persisted), ["Ordinary cached result"]);
   assert.doesNotMatch(JSON.stringify(persisted), /Private|contextual result|Guidance only result/);
+  await page.send({ type: "clearCache" });
+  assert.equal((await page.send({ type: "cacheStats" })).temporary, 0);
+  await page.translate([item]);
+  assert.equal(page.requests.length, 5);
+});
+
+test("private draft reuse is bounded and respects locale, price, glossary and credentials", async () => {
+  const settings = { engine: "relay", translationGuidance: "Courteous", allowFallback: false,
+    apiSettings: { relay: { apiKey: "fake", baseUrl: "https://relay.example/v1", model: "sample" } } };
+  let count = 0;
+  const page = fixture({ settings, respond: () => completion(`Quote ${++count}: ZXQREF0QXZ`) });
+  const quote = async (amount, target = "en-GB") => (await page.translate([{
+    text: `报价是 ${amount} USD`, role: "me", source: "zh-CN", target,
+  }])).translations[0];
+  assert.equal(await quote(300), "Quote 1: 300 USD");
+  assert.equal(await quote(300), "Quote 1: 300 USD");
+  assert.equal(await quote(300, "en-US"), "Quote 2: 300 USD");
+  assert.equal(await quote(301), "Quote 3: 301 USD");
+  page.changeSettings({ ...settings, translationGuidance: "Casual" });
+  assert.equal(await quote(300), "Quote 4: 300 USD");
+  page.changeSettings({ ...settings, apiSettings: { relay: { ...settings.apiSettings.relay, apiKey: "rotated" } } });
+  assert.equal(await quote(300), "Quote 5: 300 USD");
+  for (let amount = 302; amount < 352; amount++) await quote(amount);
+  const stats = await page.send({ type: "cacheStats" });
+  assert.equal(stats.temporary, 48);
+  assert.equal(stats.size, 0);
+  assert.equal(await quote(300), "Quote 56: 300 USD");
 });
 
 test("fallback sends only the protected current message and can be disabled", async () => {
@@ -367,6 +424,16 @@ test("a provider that corrupts a reference falls back without displaying a damag
   assert.equal(page.requests.length, 2);
 });
 
+test("regional prices remain exact, including decimal commas and spaced thousands", async () => {
+  const prices = ["1.250,50 BRL", "35\u202f000 RUB", "Rp1.250.000", "IDR 950.000", "SAR 350", "NT$1,200", "₺850"];
+  const page = fixture({ respond: ({ url }) => google(url.searchParams.get("q").replace("Total:", "合计：")) });
+  for (const price of prices) {
+    const result = await page.translate([{ text: "Total: " + price, source: "auto", target: "zh-CN" }]);
+    assert.equal(page.requests.at(-1).url.searchParams.get("q"), "Total: ZXQREF0QXZ", price);
+    assert.equal(result.translations[0], "合计： " + price);
+  }
+});
+
 test("amounts, units, model numbers, emails and literal tokens survive across paragraphs", async () => {
   const input = "Do you have a M126610LN-0001 in 41 mm for USD 1,250.00–1,300.50?\n\nIs $350 for DD4130 V2 correct?\nEmail sales+test@example.com. Code ZXQREF0QXZ.";
   const page = fixture({ respond: ({ url }) => {
@@ -499,22 +566,22 @@ test("replacing only the relay credential isolates pending work and invalidates 
   assert.doesNotMatch(JSON.stringify(saved), /secret|旧/);
 });
 
-test("v040 cache entries are ignored and translated again under v050", async () => {
-  const staleKey = "v040|google||auto|zh-cn|Hello";
+test("old cache entries are ignored and translated again under v052", async () => {
+  const staleKey = "v050|google||auto|zh-cn|Hello";
   const page = fixture({ stored: { openchatTranslationCache: { [staleKey]: "Outdated translation" } } });
   assert.equal((await page.send({ type: "cacheStats" })).size, 0);
   assert.equal((await page.translate([{ text: "Hello", source: "auto", target: "zh-CN" }])).translations?.[0], "测试译文");
   assert.equal(page.requests.length, 1);
   const persisted = await page.cacheSaved;
   assert.equal(Object.keys(persisted).length, 1);
-  assert.match(Object.keys(persisted)[0], /^v050\|/);
+  assert.match(Object.keys(persisted)[0], /^v052\|/);
   assert.equal(Object.hasOwn(persisted, staleKey), false);
 });
 
-test("loaded and newly written v050 cache entries stay within both budgets", async () => {
+test("loaded and newly written v052 cache entries stay within both budgets", async () => {
   for (const [valueLength, expectedSize] of [[12, 500], [3000, 165]]) {
     const value = "x".repeat(valueLength);
-    const entries = Object.fromEntries(Array.from({ length: 650 }, (_, i) => [`v050|test-${i}`, value]));
+    const entries = Object.fromEntries(Array.from({ length: 650 }, (_, i) => [`v052|test-${i}`, value]));
     const page = fixture({ stored: { openchatTranslationCache: entries }, respond: () => google(value) });
     assert.equal((await page.send({ type: "cacheStats" })).size, expectedSize);
     const item = { text: "New incoming message", source: "auto", target: "zh-CN" };
@@ -534,6 +601,29 @@ test("oversized batches and messages are rejected before network work", async ()
   assert.equal((await page.translate(Array(33).fill(item))).ok, false);
   assert.equal((await page.translate([{ ...item, text: "a".repeat(5001) }])).ok, false);
   assert.equal(page.requests.length, 0);
+});
+
+test("slow services abort before fallback; sole providers, Grok 4.6 and long messages keep their full budget", async () => {
+  for (const [allowFallback, text, expected, model] of [
+    [true, "请不要发货", [6000, 3000, 3000]],
+    [true, "请不要发货", [9000, 3000, 3000], "grok-4.6"],
+    [true, "长".repeat(161), [9000, 3000, 3000]],
+    [false, "先等一下", [9000]],
+  ]) {
+    const delays = [];
+    const page = fixture({
+      settings: { engine: "openai", apiSettings: { openai: { apiKey: "fake", model } }, allowFallback },
+      timer(fn, delay) { delays.push(delay); return setTimeout(fn, 0); },
+      respond: ({ init }) => new Promise((_, reject) => init.signal.addEventListener("abort", () => {
+        reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+      })),
+    });
+    const result = await page.translate([{ text, source: "zh-CN", target: "en", role: "me" }]);
+    assert.equal(result.ok, false);
+    assert.match(result.error, /timed out/);
+    assert.deepEqual(delays, expected);
+    assert.ok(page.requests.every(({ init }) => init.signal.aborted));
+  }
 });
 
 test("a rate-limited provider cools down instead of receiving repeated requests", async () => {
