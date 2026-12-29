@@ -15,7 +15,7 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     const win = frame.contentWindow;
     const doc = win.document;
     const style = doc.createElement("style");
-    style.textContent = stylesheet;
+    style.textContent = stylesheet + (options.layoutCSS || "");
     doc.head.appendChild(style);
     doc.body.innerHTML = '<header data-testid="conversation-info-header" data-id="testchat@c.us"><span dir="auto">Test contact</span></header><main></main><footer><div contenteditable="true" role="textbox"></div></footer>';
     if (options.pane) doc.body.id = "main";
@@ -281,12 +281,14 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
 
   await check("a replaced composer gets exactly one set of controls", async (page) => {
     const footer = page.doc.createElement("footer");
+    footer.style.order = "4";
     footer.innerHTML = '<div contenteditable="true" role="textbox"></div>';
     page.doc.querySelector("footer").replaceWith(footer);
     await wait();
     assert(page.doc.querySelectorAll(".wst-compose-action").length === 1, "Composer translation control missing or duplicated");
     assert(page.doc.querySelectorAll(".wst-chat-toggle").length === 1, "Chat pause control missing or duplicated");
     assert(footer.previousElementSibling.classList.contains("wst-compose-tools"), "Controls did not follow the replacement footer");
+    assert(page.win.getComputedStyle(footer.previousElementSibling).order === "4", "Controls kept the previous composer's order");
   });
 
   await check("chat search is never selected as the message composer", async (page) => {
@@ -369,12 +371,16 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
   });
 
   await check("manual mode does not automatically translate new messages", async (page) => {
+    const toggle = page.doc.querySelector(".wst-chat-toggle");
+    assert(!toggle.getClientRects().length, "Manual mode offers to pause an already disabled feature");
     page.addMessage("manual-only");
     await wait();
     assert(page.requests.length === 0, "Manual mode automatically translated a message");
     page.doc.querySelector(".wst-message-action").click();
     await wait();
     assert(page.requests.length === 1, "Manual mode translation button did not work");
+    page.changeSettings({ autoTranslate: true });
+    assert(toggle.getClientRects().length, "Re-enabling auto translation did not restore the pause control");
   }, { settings: { autoTranslate: false } });
 
   await check("repeated clicks preserve pending request deduplication", async (page) => {
@@ -403,6 +409,37 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     assert(composer.textContent === "Test draft", "Original draft was not restored");
     assert(page.requests.length === 1, "Restoring a draft made another API request");
   });
+
+  await check("a Chinese reply target can translate a pasted foreign draft into Chinese", async (page) => {
+    const composer = page.doc.querySelector("[contenteditable]");
+    page.selectReplyLanguage("zh-CN");
+    await wait(0);
+    composer.textContent = "¿Cuánto cuesta el envío?";
+    const action = page.doc.querySelector(".wst-compose-action");
+    action.click();
+    await wait(0);
+    const item = page.requests[0]?.items[0];
+    assert(item?.source === "auto" && item.target === "zh-CN", "Identical language settings bypassed detection");
+    assert(composer.textContent === "测试译文", "Pasted draft was not translated");
+    action.click();
+    await wait(0);
+    assert(composer.textContent === "¿Cuánto cuesta el envío?" && page.requests.length === 1, "Restore lost the pasted text");
+  });
+
+  await check("unchanged translations, links and oversized drafts never trigger shortcut sending", async (page) => {
+    const composer = page.doc.querySelector("[contenteditable]");
+    composer.parentElement.insertAdjacentHTML("beforeend", '<button data-testid="send">Send</button>');
+    let sends = 0;
+    composer.parentElement.querySelector("button").addEventListener("click", () => sends++);
+    for (const text of ["https://example.org/order", "字".repeat(5001), "Already in English"]) {
+      composer.textContent = text;
+      composer.dispatchEvent(new page.win.KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true }));
+      await wait(120);
+      assert(!sends && composer.textContent === text, "Shortcut sent or altered a skipped draft");
+      assert(page.doc.querySelector(".wst-compose-status")?.textContent, "Skipped draft got no explanation");
+    }
+    assert(page.requests.length === 1 && page.requests[0].items[0].text === "Already in English", "Sent a link or oversized draft for translation");
+  }, { settings: { sendAfterTranslate: true }, translate: (item) => item.text });
 
   await check("reply language is per chat and does not change incoming language", async (page) => {
     const header = page.doc.querySelector("header");
@@ -510,6 +547,10 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     press(false);
     await wait();
     assert(page.requests.length === 1 && sends === 0, "Default shortcut did not prepare the draft without sending");
+    const repeat = new page.win.KeyboardEvent("keydown", { key: "Enter", altKey: true, repeat: true, bubbles: true, cancelable: true });
+    composer.dispatchEvent(repeat);
+    await wait(0);
+    assert(repeat.defaultPrevented && composer.textContent === "测试译文" && page.requests.length === 1, "Holding Alt+Enter undid the translation or inserted a newline");
     page.changeSettings({ sendAfterTranslate: true });
     composer.textContent = "第二个草稿";
     composer.dispatchEvent(new page.win.Event("input", { bubbles: true }));
@@ -517,6 +558,21 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     await wait(250);
     assert(page.requests.length === 2 && sends === 1, "Opted-in shortcut did not use the current chat's send button");
   });
+
+  await check("switching tabs during translation disarms shortcut sending even after returning", async (page) => {
+    const composer = page.doc.querySelector("[contenteditable]");
+    composer.parentElement.insertAdjacentHTML("beforeend", '<button data-testid="send">Send</button>');
+    let sends = 0;
+    composer.parentElement.querySelector("button").addEventListener("click", () => sends++);
+    composer.textContent = "先别发货";
+    composer.dispatchEvent(new page.win.KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true }));
+    page.setHidden(true);
+    page.setHidden(false);
+    page.replies.shift()();
+    await wait();
+    assert(!sends && composer.textContent === "测试译文", "A backgrounded draft was sent or lost");
+    assert(page.doc.querySelector(".wst-compose-status").textContent.includes("手动发送"), "Missing manual confirmation hint");
+  }, { delayed: true, settings: { sendAfterTranslate: true } });
 
   await check("composition start cancels a pending draft before the first input event", async (page) => {
     const composer = page.doc.querySelector("[contenteditable]");
@@ -607,6 +663,35 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     await wait();
     assert(text.isConnected, "Selecting translation text dismisses it");
   }, { echo: true });
+
+  if (stylesheet) await check("original text is hidden only with a usable translation and reappears on dismissal", async (page) => {
+    const message = page.addMessage("source");
+    const source = message.querySelector(".selectable-text");
+    message.insertAdjacentHTML("afterbegin", '<div data-testid="quoted-message"><span class="selectable-text">Quote</span></div>');
+    message.insertAdjacentHTML("beforeend", '<span data-testid="msg-time">12:10</span>');
+    const visible = (node) => Boolean(node.getClientRects().length);
+    await wait();
+    assert(visible(source), "Original disappeared before the provider replied");
+    page.replies.shift()();
+    await wait(0);
+    assert(!visible(source) && visible(message.querySelector(".wst-translation-text")), "Translation-only mode ignored");
+    assert(visible(message.querySelector("[data-testid=quoted-message] span")) && visible(message.querySelector("[data-testid=msg-time]")), "Metadata was hidden");
+    const scans = page.metrics.documentScans;
+    page.changeSettings({ showOriginal: true });
+    assert(visible(source), "Original stayed hidden after enabling it");
+    page.changeSettings({ showOriginal: false });
+    await wait();
+    assert(!visible(source) && page.requests.length === 1 && page.metrics.documentScans === scans, "Display changes reprocessed the chat");
+    message.querySelector(".wst-translation-action").click();
+    await wait();
+    assert(visible(source) && source.textContent === "Hello source", "Closing a translation lost the original");
+    message.querySelector(".wst-message-action").click();
+    page.replies.shift()();
+    await wait(0);
+    assert(!visible(source), "Manual translation did not use the current display setting");
+    page.setEnabled(false);
+    assert(visible(source), "Disabling the extension left original messages hidden");
+  }, { delayed: true, settings: { showOriginal: false } });
 
   await check("videos, voice notes, files and QR bubbles have no translation controls", async (page) => {
     const examples = [
@@ -749,12 +834,40 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     const next = editor.cloneNode(false);
     next.textContent = "请确认";
     editor.replaceWith(next);
+    next.parentElement.insertAdjacentHTML("beforeend", '<button data-testid="send">Send</button>');
+    let sends = 0;
+    next.parentElement.querySelector("button").addEventListener("click", () => sends++);
     await wait();
-    page.doc.querySelector(".wst-compose-action").click();
-    await wait(0);
+    next.dispatchEvent(new page.win.KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true }));
+    await wait(200);
     assert(page.requests[1].items[0].context.length === 0, "Old contact's context leaked into the new draft");
     assert(next.textContent === "测试译文", "A missing header ID should not block draft translation");
-  }, { pane: true, settings: { engine: "relay", useChatContext: true, autoTranslate: false } });
+    assert(!sends && page.doc.querySelector(".wst-compose-status")?.textContent.includes("手动发送"), "An old bubble authorized sending to a same-name contact");
+    assert(page.requests[1].items[0].target === "en", "New composer inherited previous contact's language");
+  }, {
+    pane: true, settings: { engine: "relay", useChatContext: true, autoTranslate: false, sendAfterTranslate: true },
+    stored: { openchatReplyLanguages: { "chat:testchat@c.us": "ru" } },
+  });
+
+  await check("shortcut requires a matching header ID both before and after translation", async (page) => {
+    const header = page.doc.querySelector("header");
+    const composer = page.doc.querySelector("[contenteditable]");
+    composer.parentElement.insertAdjacentHTML("beforeend", '<button data-testid="send">Send</button>');
+    let sends = 0;
+    composer.parentElement.querySelector("button").addEventListener("click", () => sends++);
+    page.addMessage("matching");
+    await wait();
+    for (const startWithId of [true, false]) {
+      composer.textContent = "请确认";
+      composer.dispatchEvent(new page.win.Event("input", { bubbles: true }));
+      composer.dispatchEvent(new page.win.KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true }));
+      if (startWithId) delete header.dataset.id;
+      else header.dataset.id = "testchat@c.us";
+      page.replies.shift()();
+      await wait(200);
+      assert(composer.textContent === "测试译文" && !sends, "Missing header ID should keep the result as a draft");
+    }
+  }, { pane: true, delayed: true, settings: { autoTranslate: false, sendAfterTranslate: true } });
 
   await check("a fallback is labeled on messages and cannot trigger shortcut auto-send", async (page) => {
     const message = page.addMessage("fallback");
@@ -869,6 +982,32 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     assert(toolbar.getBoundingClientRect().bottom <= footer.getBoundingClientRect().top, "Toolbar overlaps the native composer");
   });
 
+  if (stylesheet) await check("ordered chat keeps all controls clickable above the wallpaper and below dialogs", async ({ doc, win }) => {
+    doc.body.insertAdjacentHTML("afterbegin", '<div style="position:absolute;inset:0"></div>');
+    const toolbar = doc.querySelector(".wst-compose-tools");
+    const controls = [...toolbar.querySelectorAll("select, button")];
+    const hit = (control) => {
+      const { x, y, width, height } = control.getBoundingClientRect();
+      return doc.elementFromPoint(x + width / 2, y + height / 2);
+    };
+    const blocked = controls.filter((control) => hit(control) !== control);
+    assert(controls.length === 3 && !blocked.length, "Blocked controls: " + blocked.map((control) => control.className).join(", "));
+    const row = toolbar.getBoundingClientRect();
+    assert(row.top >= doc.querySelector("main").getBoundingClientRect().bottom &&
+      row.bottom === doc.querySelector("footer").getBoundingClientRect().top, "Toolbar is not between the messages and composer");
+    assert(win.getComputedStyle(toolbar.querySelector("select")).appearance !== "none", "Missing native language arrow");
+    const overlay = doc.createElement("div");
+    overlay.style.cssText = "position:absolute;inset:0;z-index:3";
+    doc.body.appendChild(overlay);
+    assert(controls.every((control) => hit(control) === overlay), "Toolbar intercepts clicks on a native overlay");
+  }, { layoutCSS: `
+    body { position:relative; display:flex; flex-direction:column; height:100vh; margin:0 }
+    header { z-index:1000 }
+    main { position:relative; order:2; z-index:1; flex:1 }
+    footer { position:relative; order:3; z-index:2; height:50px }
+    select { appearance:none; width:100% }
+  ` });
+
   await check("controls fit a narrow dark window and disappear when disabled", async (page) => {
     page.win.frameElement.style.width = "320px";
     page.doc.head.insertAdjacentHTML("beforeend", '<style>body { --panel-background:#202c33; --primary:#fff; display:flex; flex-direction:column; margin:0; background:#111b21 } footer { display:flex; min-height:50px } [contenteditable] { flex:1; min-height:24px }</style>');
@@ -876,6 +1015,8 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     assert(page.doc.documentElement.scrollWidth <= 320, "Toolbar causes horizontal overflow");
     if (stylesheet) {
       assert(page.win.getComputedStyle(toolbar).backgroundColor === "rgb(32, 44, 51)", "Toolbar ignores WhatsApp's dark panel color");
+      const label = toolbar.querySelector(".wst-reply-language span");
+      assert(label.getBoundingClientRect().height <= parseFloat(page.win.getComputedStyle(label).lineHeight) + 1, "Reply label wrapped");
       page.setEnabled(false);
       await wait();
       assert(page.win.getComputedStyle(toolbar).display === "none", "Disabled extension leaves controls in the layout");

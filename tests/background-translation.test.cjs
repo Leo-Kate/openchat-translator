@@ -69,6 +69,19 @@ test("free translators separate explicit holds, leaving quotes and conditions in
   }
 });
 
+test("optional watch wording fixes size-specific models without changing prices, links or general terms", async () => {
+  const page = fixture({ respond: () => google("不要 ZXQREF0QXZ 模型，要 ZXQREF1QXZ 的模型。ZXQREF2QXZ 模型 ZXQREF3QXZ") });
+  const item = { text: "Modelo de 36 mm o 41 mm? 280 USD https://example.com/41mm模型", source: "auto", target: "zh-CN" };
+  const ordinary = "不要 36 mm 模型，要 41 mm 的模型。280 USD 模型 https://example.com/41mm模型";
+  assert.equal((await page.translate([item])).translations[0], ordinary);
+  page.changeSettings({ watchTerms: true });
+  assert.equal((await page.translate([item])).translations[0], "不要 36 mm 款，要 41 mm 款。280 USD 模型 https://example.com/41mm模型");
+  assert.equal((await page.translate([{ ...item, text: item.text.replace("Modelo", "Diagram") }])).translations[0], ordinary);
+  assert.equal((await page.translate([{ ...item, target: "en" }])).translations[0], ordinary);
+  page.changeSettings({ watchTerms: false });
+  assert.equal((await page.translate([item])).translations[0], ordinary);
+});
+
 test("sample preview uses only the selected engine, locale and unsaved terminology", async () => {
   const request = { type: "testProvider", provider: "relay", apiSettings: {
     relay: { apiKey: "fake-key", baseUrl: "https://demo.example/v1", model: "sample-model" },

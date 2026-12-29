@@ -53,12 +53,13 @@
     </section>
 
     <section class="panel stagger" style="--delay: 120ms">
-      <div class="panel-heading"><span>AI 翻译质量</span></div>
-      <p class="field-help" id="aiQualityUnavailable">在「翻译引擎」中选择 AI 服务商后，即可设置术语、口吻和对话上下文。</p>
+      <div class="panel-heading"><span>翻译质量</span></div>
+      <label class="check-row"><input id="watchTerms" type="checkbox" aria-describedby="watchHelp"><span>使用腕表术语</span></label>
+      <p class="field-help" id="watchHelp">常规引擎可把中文译文中的「41 mm 模型」校正为「41 mm 款」。AI 还会参考表冠、机芯等术语。</p>
+      <p class="field-help" id="aiQualityUnavailable">选择 AI 引擎后，可自定义术语、口吻和对话上下文。</p>
       <div id="aiQualityFields" hidden>
         <label>自定义术语和口吻<textarea id="translationGuidance" rows="3" maxlength="800" aria-describedby="guidanceHelp" placeholder="表冠 = crown&#10;用礼貌、简洁的商务口吻"></textarea></label>
         <p class="field-help" id="guidanceHelp">每行一条，最多 800 字。翻译和测试时一并发给所选 AI。</p>
-        <label class="check-row"><input id="watchTerms" type="checkbox"><span>使用腕表术语</span></label>
         <label class="check-row"><input id="useChatContext" type="checkbox" aria-describedby="contextHelp"><span>参考此前消息</span></label>
         <p class="field-help" id="contextHelp">自动和手动翻译时，最多附上同一对话附近的两条前文，每条最多 240 字。仅发给所选 AI。草稿无法确认联系人时，只翻译草稿。</p>
       </div>
@@ -69,8 +70,9 @@
       <label class="check-row"><input id="autoDetectIncoming" type="checkbox"><span>自动检测客户语言并翻译为我的语言</span></label>
       <label class="check-row"><input id="autoTranslate" type="checkbox"><span>自动翻译收到的消息</span></label>
       <label class="check-row"><input id="translateOutgoing" type="checkbox"><span>按请求翻译发出的消息</span></label>
-      <label class="check-row"><input id="sendAfterTranslate" type="checkbox"><span>Alt + Enter 翻译并发送</span></label>
-      <label class="check-row"><input id="showOriginal" type="checkbox"><span>保留原文显示</span></label>
+      <label class="check-row"><input id="sendAfterTranslate" type="checkbox" aria-describedby="sendHelp"><span>Alt + Enter 翻译并发送</span></label>
+      <p class="field-help" id="sendHelp">默认只写入草稿。无法确认联系人、译文无变化或使用备用引擎时，仍需手动发送。</p>
+      <label class="check-row"><input id="showOriginal" type="checkbox"><span>在译文上方保留原文</span></label>
     </section>
 
     <section class="panel stagger" style="--delay: 200ms">

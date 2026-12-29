@@ -17,6 +17,12 @@
   animation: wst-exit 130ms ease-in both;
 }
 
+/* The original becomes visible as soon as its translation disappears. */
+html[data-openchat-translator="on"][data-wst-hide-original="true"]
+  [data-wst-message]:has(.wst-translation-row[data-wst-translation]) [data-wst-original] {
+  display: none;
+}
+
 .wst-translation-row[data-error="true"] {
   background: #fff1f2;
   border-color: #be123c;
@@ -124,7 +130,8 @@
   gap: 4px;
 }
 
-.wst-reply-select { max-width: 174px; padding: 0 4px; }
+.wst-reply-language > span { flex: none; white-space: nowrap; }
+.wst-reply-select { appearance: auto; width: auto; max-width: 174px; padding: 0 4px; }
 
 .wst-compose-tools {
   align-items: center;
@@ -138,10 +145,14 @@
   justify-content: flex-start;
   min-height: 34px;
   padding: 3px 8px;
+  /* Match the composer layer above the chat wallpaper. */
+  position: relative;
   width: 100%;
+  z-index: 2;
 }
 
 .wst-compose-tools > button { flex: 0 0 auto; }
+.wst-compose-tools > [hidden] { display: none; }
 html[data-openchat-translator="off"] :is(.wst-compose-tools, .wst-message-action, .wst-translation-row) { display: none; }
 
 .wst-compose-status {

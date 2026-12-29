@@ -268,7 +268,7 @@ function languageLabel(language) {
 const AI_ENGINES = new Set(["openai", "anthropic", "gemini", "doubao", "qwen", "relay"]);
 
 function translationHints(settings, item, engine) {
-  if (!AI_ENGINES.has(engine)) return null;
+  if (!AI_ENGINES.has(engine)) return settings.watchTerms === true ? { watchTerms: true, context: [] } : null;
   const context = [];
   if (settings.useChatContext === true && Array.isArray(item.context)) {
     for (const entry of item.context.slice(-2)) {
@@ -348,7 +348,7 @@ function protectReferences(text) {
   });
   return {
     text: masked,
-    restore(translated) {
+    restore(translated, watchTerms = false) {
       const tokens = new RegExp(`${prefix}(\\d+)QXZ`, "g");
       const seen = new Set();
       for (const [, digits] of translated.matchAll(tokens)) {
@@ -359,6 +359,12 @@ function protectReferences(text) {
         seen.add(index);
       }
       if (seen.size !== references.length) throw new Error("Provider changed a protected reference");
+      // Correct literal "36 mm 模型" only beside a protected watch size, before restoring URLs and other references.
+      if (watchTerms && /\b(?:models?|modelos?|modèles?|modelle?|modello|modelli|watches|watch)\b|модел[ьи]|腕表|手表/iu.test(masked)) {
+        const sizedModel = new RegExp(`(${prefix}(\\d+)QXZ)[ \\t]*(?:的[ \\t]*)?模型`, "g");
+        translated = translated.replace(sizedModel, (match, token, index) =>
+          /^\d{2}(?:[.,]\d+)?\s*mm$/i.test(references[index]) ? token + " 款" : match);
+      }
       if (breaks.length) {
         let next = 0;
         const lineTokens = new RegExp(`\\s*${prefix}(${breaks.join("|")})QXZ\\s*`, "g");
@@ -505,7 +511,8 @@ async function translateOne({ text, source, target, engine, apiSettings, hints, 
       const input = AI_ENGINES.has(provider) ? aiInput(protectedText.text, hints) : protectedText.text;
       if (AI_ENGINES.has(provider)) config.hints = hints;
       const translated = await translate(input, source, target, config, clean);
-      return { text: protectedText.restore(translated), provider };
+      const watchTerms = hints?.watchTerms && normalizeLanguage(target) === "zh-cn" && !AI_ENGINES.has(provider);
+      return { text: protectedText.restore(translated, watchTerms), provider };
     } catch (error) {
       errors.push(error?.message || `${provider} failed`);
     }

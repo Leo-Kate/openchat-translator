@@ -15,6 +15,7 @@
     activeChatLabel: "当前对话",
     activeChatStable: false,
     lastStableChat: null,
+    staleBubbleId: "",
     chatRevision: 0,
     temporaryReplyLanguage: "",
     replySaving: false,
@@ -279,19 +280,27 @@
     return id.match(/^(?:true|false)[_-]([^_]+?@[a-z.]+)[_-]/i)?.[1] || "";
   }
 
-  function readActiveChat() {
+  function readActiveChat(checkComposer = false) {
     const pane = document.querySelector("#main") || document;
     const info = pane.querySelector("[data-testid='conversation-info-header']");
     const header = info || pane.querySelector("header");
     const name = header?.querySelector("span[dir='auto'], span[title]") || header;
     const headerId = header?.getAttribute("data-id")?.match(/^[^@\s]+@[a-z.]+$/i)?.[0];
-    const id = headerId || messageChatId(pane.querySelector(messageIdSelector));
+    const bubble = !headerId && pane.querySelector(messageIdSelector);
+    const id = headerId || messageChatId(bubble);
     const title = (name?.textContent || name?.innerText || "").trim().split("\n")[0].slice(0, 120);
     const label = title || "当前对话";
     const identity = id ? "chat:" + normalizeChatKey(id) : "";
     // WhatsApp can update the title before replacing the previous chat's IDs.
     const previous = state.lastStableChat;
-    const stable = Boolean(identity && !(previous?.key === identity && previous.label !== label));
+    // A replacement editor can still sit below the previous contact's bubbles.
+    const bubbleId = bubble ? bubble.getAttribute("data-id") : "";
+    if (checkComposer && bubbleId && previous?.key === identity && state.observedMessages.has(bubble)) {
+      const composer = readComposer();
+      if (composer && !state.boundComposers.has(composer)) state.staleBubbleId = bubbleId;
+    }
+    if (headerId || (bubbleId && bubbleId !== state.staleBubbleId)) state.staleBubbleId = "";
+    const stable = Boolean(identity && !state.staleBubbleId && !(previous?.key === identity && previous.label !== label));
     return { key: stable ? identity : title ? "chat:" + normalizeChatKey(title) : "", label, stable, headerId };
   }
 
@@ -317,6 +326,7 @@
     const toolbar = state.toolbar;
     if (!toolbar) return;
     const toggle = toolbar.querySelector(".wst-chat-toggle");
+    toggle.hidden = !state.settings?.autoTranslate;
     const pauseLabel = muted ? "恢复自动翻译" : "暂停自动翻译";
     if (toggle.textContent !== pauseLabel) toggle.textContent = pauseLabel;
     if (toggle.dataset.muted !== paused) toggle.dataset.muted = paused;
@@ -340,8 +350,8 @@
   }
 
   function refreshActiveChat() {
-    const next = readActiveChat();
-    if (isCurrentChat(next)) return;
+    const next = readActiveChat(true);
+    if (isCurrentChat(next)) return next;
     state.activeChatKey = next.key;
     state.activeChatLabel = next.label;
     state.activeChatStable = next.stable;
@@ -353,6 +363,7 @@
     cancelAutomaticTranslations();
     clearComposerStatus(state.toolbar);
     updateControls();
+    return next;
   }
 
   async function setCurrentChatMuted(muted) {
@@ -394,7 +405,7 @@
     return new Map(Object.entries(value || {}).filter(([, language]) => Object.hasOwn(LANG_LABELS, language)).slice(-MAX_CHAT_PREFERENCES));
   }
 
-  function messageText(message) {
+  function messageText(message, originals) {
     const parts = [];
     let anchor = message;
     // Limit extraction to the message or caption and keep its line breaks.
@@ -411,6 +422,8 @@
       const text = (copy.textContent || "").replace(/\r\n?/g, "\n").trim();
       if (!text) continue;
       parts.push(text);
+      // Keep interactive content and mixed text/metadata intact in translation-only mode.
+      if (originals && !element.querySelector(`${excludedTextSelector}, a, img, audio, video, canvas`)) originals.push(element);
       anchor = element.parentElement || message;
     }
     const text = parts.join("\n");
@@ -580,10 +593,12 @@
       if (state.contextInvalidated || state.settings !== settings || message.isConnected === false || state.chatRevision !== chatRevision) return;
       if (!force && (state.translationEpoch !== epoch || currentChatMuted())) return;
       if (!message.matches(messageSelector) || !isCurrentChat(readActiveChat())) return;
-      const { text, anchor } = messageText(message);
+      const originals = [];
+      const { text, anchor } = messageText(message, originals);
       if (text !== sourceText || messageId(message, text) !== id) return;
       if (result.ok && result.translations?.[0]) {
         state.failures.delete(message);
+        for (const node of originals) node.dataset.wstOriginal = "true";
         renderTranslation(message, anchor, result.translations[0], target, result.providers?.[0]);
         state.scanned.set(message, { id, source: text, target, sourceLanguage: source, engine: settings.engine, qualityRevision: state.qualityRevision });
       } else {
@@ -806,7 +821,7 @@
 
   async function translateComposer(sendAfter = false) {
     if (!state.settings?.enabled || state.contextInvalidated || state.replySaving) return;
-    refreshActiveChat();
+    const chat = refreshActiveChat();
     const composer = readComposer();
     const toolbar = state.toolbar;
     if (!composer || !toolbar || state.composerRequest || state.composingComposers.has(composer)) return;
@@ -823,12 +838,20 @@
     const draft = saved?.composer === composer && saved.translated === value ? saved : null;
     const restoring = draft?.target === target;
     const original = draft?.original || value;
-    const request = { composer };
-    const stillCurrent = (text) => {
+    if (!restoring && original.length > 5000) {
+      setComposerStatus(toolbar, "草稿超过 5000 字 请分段翻译", true);
+      return;
+    }
+    if (!restoring && isNonTranslatableText(original)) {
+      setComposerStatus(toolbar, "没有需要翻译的文字");
+      return;
+    }
+    const request = { composer, canSend: sendAfter && !document.hidden && chat.stable && Boolean(chat.headerId) };
+    const stillCurrent = (text, currentChat) => {
       if (state.composerRequest !== request || state.settings !== settings || state.chatRevision !== chatRevision ||
           state.composerRevision !== revision || state.composingComposers.has(composer) ||
           target !== replyLanguage() || readComposer() !== composer || composerText(composer) !== text) return false;
-      return isCurrentChat(readActiveChat());
+      return isCurrentChat(currentChat);
     };
     state.composerRequest = request;
     clearComposerStatus(toolbar);
@@ -838,17 +861,17 @@
         type: "translate",
         items: [{
           text: original,
-          source: settings.sourceLang === "auto" ? "zh-CN" : settings.sourceLang,
+          source: settings.sourceLang === target ? "auto" : settings.sourceLang,
           target,
           engine: settings.engine,
           context: translationContext(),
           role: "me",
         }],
       });
-      if (!stillCurrent(value)) return;
+      if (!stillCurrent(value, readActiveChat())) return;
       const translated = restoring ? original : result.translations?.[0];
       if (!restoring && (!result.ok || !translated)) {
-        setComposerStatus(toolbar, original.length > 5000 ? "草稿过长 请分段翻译" : "翻译失败 请重试或检查引擎设置", true);
+        setComposerStatus(toolbar, "翻译失败 请重试或检查引擎设置", true);
         return;
       }
       if (value !== translated && !writeComposer(composer, translated)) {
@@ -858,13 +881,15 @@
       state.composerDraft = !restoring && translated !== original ? { composer, original, translated, target } : null;
       const provider = result?.providers?.[0];
       const service = providerLabel(provider);
-      const fallback = provider && provider !== settings.engine;
-      const status = restoring ? "已恢复原文" : translated === original ? "草稿无需翻译" : "已写入译文";
+      const fallback = !restoring && provider !== settings.engine;
+      const unchanged = translated === original || translated === value;
+      const status = restoring ? "已恢复原文" : unchanged ? "译文无变化 请检查回复语言" : "已写入译文";
       setComposerStatus(toolbar, [status, service, sendAfter && fallback ? "请检查后发送" : ""].filter(Boolean).join(" · "));
-      if (sendAfter && !restoring && !fallback) {
-        await nextFrame();
-        if (!stillCurrent(translated)) return;
-        if (state.activeChatStable && sendComposer(composer)) state.composerDraft = null;
+      if (sendAfter && !restoring && !unchanged && !fallback) {
+        if (request.canSend) await nextFrame();
+        const current = readActiveChat();
+        if (!stillCurrent(translated, current)) return;
+        if (request.canSend && chat.headerId === current.headerId && sendComposer(composer)) state.composerDraft = null;
         else setComposerStatus(toolbar, "草稿已就绪 请手动发送");
       }
     } catch (error) {
@@ -925,11 +950,13 @@
     if (state.composerDraft?.composer !== composer) state.composerDraft = null;
     if (state.composerRequest?.composer !== composer) state.composerRequest = null;
     let toolbar = state.toolbar;
-    if (!toolbar || toolbar.nextElementSibling !== footer) {
+    if (!toolbar || toolbar.nextElementSibling !== footer || !state.boundComposers.has(composer)) {
       clearComposerStatus(toolbar);
       toolbar?.remove();
       toolbar = document.createElement("div");
       toolbar.className = "wst-compose-tools";
+      // Equal flex order keeps the toolbar immediately before the composer in both layouts.
+      toolbar.style.order = getComputedStyle(footer).order;
       toolbar.setAttribute("role", "group");
       toolbar.setAttribute("aria-label", "聊天翻译");
 
@@ -1015,11 +1042,18 @@
         if (event.key === "Enter" && event.altKey && !event.ctrlKey && !event.metaKey) {
           event.preventDefault();
           event.stopPropagation();
+          if (event.repeat) return;
           translateComposer(state.settings.sendAfterTranslate);
         }
       });
     }
     updateControls();
+  }
+
+  function applyDisplaySettings() {
+    const root = document.documentElement.dataset;
+    root.openchatTranslator = state.settings?.enabled ? "on" : "off";
+    root.wstHideOriginal = String(state.settings?.showOriginal === false);
   }
 
   async function loadSettings() {
@@ -1037,7 +1071,7 @@
       translationColor: "#2563eb",
       fontSize: 13,
     });
-    document.documentElement.dataset.openchatTranslator = state.settings.enabled ? "on" : "off";
+    applyDisplaySettings();
   }
 
   async function loadChatPreferences() {
@@ -1112,6 +1146,7 @@
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      if (state.composerRequest) state.composerRequest.canSend = false;
       cancelDomUpdate();
       cancelAutomaticTranslations();
     }
@@ -1142,22 +1177,27 @@
     if (changes.openchatSettings) {
       const { oldValue: before, newValue: after } = changes.openchatSettings;
       const engine = after?.engine;
-      const relevant = ["engine", "sourceLang", "targetLang", "autoDetectIncoming", "allowFallback"];
+      const relevant = ["engine", "sourceLang", "targetLang", "autoDetectIncoming", "allowFallback", "watchTerms"];
       if (["openai", "anthropic", "gemini", "doubao", "qwen", "relay"].includes(engine)) {
-        relevant.push("watchTerms", "translationGuidance", "useChatContext");
+        relevant.push("translationGuidance", "useChatContext");
       }
-      if (relevant.some((key) => before?.[key] !== after?.[key]) ||
-          JSON.stringify(before?.apiSettings?.[engine]) !== JSON.stringify(after?.apiSettings?.[engine])) {
+      const qualityChanged = relevant.some((key) => before?.[key] !== after?.[key]) ||
+        JSON.stringify(before?.apiSettings?.[engine]) !== JSON.stringify(after?.apiSettings?.[engine]);
+      if (qualityChanged) {
         state.qualityRevision++;
         state.failures = new WeakMap();
       }
-      state.settings = publicSettings(after);
+      const visualOnly = state.settings && before && after && !qualityChanged &&
+        ["enabled", "autoTranslate", "translateOutgoing", "sendAfterTranslate"].every((key) => before[key] === after[key]);
+      if (visualOnly) Object.assign(state.settings, publicSettings(after));
+      else state.settings = publicSettings(after);
+      applyDisplaySettings();
       if (after?.enabled && (before?.fontSize !== after.fontSize || before?.translationColor !== after.translationColor)) {
         document.querySelectorAll(".wst-translation-row").forEach(setVisual);
       }
+      if (visualOnly) return;
       state.composerRequest = null;
       clearComposerStatus(state.toolbar);
-      document.documentElement.dataset.openchatTranslator = state.settings?.enabled ? "on" : "off";
       cancelDomUpdate();
       cancelAutomaticTranslations();
       if (!state.settings?.enabled) {
