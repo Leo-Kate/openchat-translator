@@ -696,15 +696,17 @@
       if (!state.settings?.enabled || !state.settings.autoTranslate || state.contextInvalidated || document.hidden || currentChatMuted() ||
           !isCurrentChat(readActiveChat())) return;
       while (state.autoActive < MAX_AUTO_ACTIVE && state.autoQueue.size) {
-        const prioritize = state.autoQueue.size > MAX_AUTO_ACTIVE;
-        const message = prioritize && state.autoPreferNewest ? newestQueuedMessage() : state.autoQueue.values().next().value;
+        // Even two waiting messages compete when only one request has finished.
+        const freeSlots = MAX_AUTO_ACTIVE - state.autoActive;
+        const takeNewest = state.autoPreferNewest && state.autoQueue.size > freeSlots;
+        const message = takeNewest ? newestQueuedMessage() : state.autoQueue.values().next().value;
         dequeueAutomaticMessage(message);
         if (!message.isConnected || !message.matches(messageSelector)) {
           releaseMessage(message);
           continue;
         }
         if ((visibilityObserver && !state.visibleMessages.has(message)) || isOutgoing(message) || !matchesAutomaticChat(message)) continue;
-        if (prioritize) state.autoPreferNewest = !state.autoPreferNewest;
+        state.autoPreferNewest = !takeNewest;
         state.autoActive++;
         translateMessage(message).finally(() => {
           state.autoActive--;

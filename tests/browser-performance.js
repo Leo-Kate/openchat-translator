@@ -1196,6 +1196,24 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
       "Replacement bubble lost the response or triggered another request");
   }, { pane: true, delayed: true });
 
+  await check("a fresh arrival takes the first free slot even with just one older message waiting", async (page) => {
+    const history = ["first", "second", "third"].map((id) => page.addMessage(id));
+    await wait();
+    const latest = page.addMessage("latest");
+    await wait();
+    assert(page.replies.length === 2, "A fresh arrival exceeded the two-request cap");
+
+    page.replies.shift()();
+    await wait(30);
+    assert(page.requests[2]?.items[0].text === "Hello latest", "New arrival waited for both earlier requests");
+    page.replies.shift()();
+    await wait(30);
+    page.replies.splice(0).forEach((reply) => reply());
+    await wait(0);
+    assert(page.requests.length === 4 && [...history, latest].every((row) => row.querySelector(".wst-translation-row")),
+      "An older message was lost or translated twice");
+  }, { delayed: true });
+
   await check("new visible messages pass a full history queue and older visible work still completes", async (page) => {
     page.addMessage("slow-first");
     page.addMessage("slow-second");
