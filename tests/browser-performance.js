@@ -595,7 +595,7 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     press();
     await wait(0);
     assert(page.replies.length === 1, "Shortcut did not recover after composition");
-    composer.addEventListener("change", () => compose("compositionstart"), { once: true });
+    composer.addEventListener("input", () => compose("compositionstart"), { once: true });
     page.replies.shift()();
     await wait(250);
     assert(composer.textContent === "测试译文" && sends === 0, "Composition begun after draft write still allowed sending");
@@ -615,6 +615,60 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     assert(page.requests.length === 0, `Media translated UI: ${page.requests.map((request) => request.items[0].text).join(" | ")}`);
     assert(!media.querySelector(".wst-translation-row"), "Media received a bogus translation");
   }, { echo: true });
+
+  await check("one Chinese draft produces one editor insertion even when rendering is deferred", async (page) => {
+    const composer = page.doc.querySelector("[contenteditable]");
+    const action = page.doc.querySelector(".wst-compose-action");
+    const original = "谢谢！\n谢谢！";
+    const translated = "Thank you!\nThank you!";
+    composer.style.whiteSpace = "pre-wrap";
+    composer.textContent = original;
+    // A controlled editor commits its own model after consuming the selected text.
+    const edits = [];
+    const insert = (event) => {
+      if (!event.data) return;
+      event.preventDefault();
+      edits.push(event.data);
+      page.win.queueMicrotask(() => { composer.textContent = edits.join(""); });
+    };
+    composer.addEventListener("beforeinput", insert);
+    composer.addEventListener("input", insert);
+    action.click();
+    action.click();
+    await wait();
+    assert(page.requests.length === 1 && page.requests[0].items[0].text === original, "Draft requested more than once or source changed");
+    assert(edits.length === 1 && composer.innerText === translated, `One translation caused ${edits.length} editor insertions`);
+    edits.length = 0;
+    action.click();
+    await wait();
+    assert(edits.length === 1 && composer.innerText === original && page.requests.length === 1, "Restore duplicated or retranslated the original");
+  }, { translate: () => "Thank you!\nThank you!" });
+
+  await check("an editor that already replaced the text receives no extra native or synthetic input", async (page) => {
+    const composer = page.doc.querySelector("[contenteditable]");
+    composer.textContent = "请确认一下";
+    let inputs = 0;
+    composer.addEventListener("beforeinput", (event) => { composer.textContent = event.data; });
+    composer.addEventListener("input", () => inputs++);
+    page.doc.querySelector(".wst-compose-action").click();
+    await wait();
+    assert(!inputs && composer.textContent === "Please confirm.", "Already handled replacement was replayed");
+  }, { translate: () => "Please confirm." });
+
+  await check("a rejected replacement leaves the original draft intact and disarms shortcut sending", async (page) => {
+    const composer = page.doc.querySelector("[contenteditable]");
+    composer.innerHTML = "<p><strong>暂时别发货</strong></p>";
+    const original = composer.firstElementChild;
+    composer.addEventListener("beforeinput", (event) => event.preventDefault());
+    composer.parentElement.insertAdjacentHTML("beforeend", '<button data-testid="send">Send</button>');
+    let sends = 0;
+    composer.parentElement.querySelector("button").onclick = () => sends++;
+    composer.dispatchEvent(new page.win.KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true }));
+    await wait();
+    assert(page.requests.length === 1 && !sends && composer.firstElementChild === original &&
+      composer.textContent === "暂时别发货", "Canceled editor replacement was forced or sent");
+    assert(page.doc.querySelector(".wst-compose-status")?.textContent.includes("检查输入框"), "Unconfirmed draft reported success");
+  }, { settings: { sendAfterTranslate: true } });
 
   await check("repeated draft translation and restore never append duplicate text", async (page) => {
     const composer = page.doc.querySelector("[contenteditable]");

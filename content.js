@@ -838,46 +838,30 @@
     return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   }
 
-  function writeComposer(composer, value) {
-    if (!composer || state.composingComposers.has(composer)) return false;
+  function writeComposer(composer, value, canReplace) {
+    composer.focus();
+    if (document.activeElement !== composer || !canReplace()) return false;
     state.composerWriting = true;
     try {
-      composer.focus();
       const selection = window.getSelection();
       const range = document.createRange();
       range.selectNodeContents(composer);
       selection.removeAllRanges();
       selection.addRange(range);
-      try {
-        composer.dispatchEvent(new InputEvent("beforeinput", {
-          bubbles: true,
-          composed: true,
-          inputType: "insertReplacementText",
-          data: value,
-        }));
-      } catch {
-        composer.dispatchEvent(new Event("beforeinput", { bubbles: true, composed: true }));
+      // Lexical consumes beforeinput itself. Only a plain, untouched editor needs native insertion.
+      const useDefault = composer.dispatchEvent(new InputEvent("beforeinput", {
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+        inputType: "insertReplacementText",
+        data: value,
+      }));
+      if (useDefault && canReplace()) {
+        if (document.activeElement !== composer || selection.rangeCount !== 1 ||
+            selection.getRangeAt(0) !== range || range.collapsed) return false;
+        document.execCommand("insertText", false, value);
       }
-      let changed = false;
-      try { changed = document.execCommand("insertText", false, value); } catch { changed = false; }
-      if (!changed || composerText(composer) !== value) composer.replaceChildren(document.createTextNode(value));
-      try {
-        composer.dispatchEvent(new InputEvent("input", {
-          bubbles: true,
-          composed: true,
-          inputType: "insertReplacementText",
-          data: value,
-        }));
-      } catch {
-        composer.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-      }
-      composer.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-      const end = document.createRange();
-      end.selectNodeContents(composer);
-      end.collapse(false);
-      selection.removeAllRanges();
-      selection.addRange(end);
-      return composerText(composer) === value;
+      return true;
     } finally {
       state.composerWriting = false;
     }
@@ -938,9 +922,14 @@
         setComposerStatus(toolbar, "翻译失败 请重试或检查引擎设置", true);
         return;
       }
-      if (value !== translated && !writeComposer(composer, translated)) {
-        setComposerStatus(toolbar, "写入草稿失败 请重试", true);
-        return;
+      if (value !== translated) {
+        const attempted = writeComposer(composer, translated, () => stillCurrent(value, readActiveChat()));
+        // Allow a deferred editor commit without retrying the insertion or waiting on hidden tabs.
+        if (attempted && composerText(composer) !== translated) await new Promise((resolve) => setTimeout(resolve, 50));
+        if (!attempted || !stillCurrent(translated, readActiveChat())) {
+          if (state.composerRequest === request) setComposerStatus(toolbar, "草稿未确认 请检查输入框", true);
+          return;
+        }
       }
       state.composerDraft = !restoring && translated !== original ? { composer, original, translated, target } : null;
       const provider = result?.providers?.[0];
