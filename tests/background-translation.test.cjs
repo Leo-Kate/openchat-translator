@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const { webcrypto } = require("node:crypto");
 
 const source = fs.readFileSync(path.join(__dirname, "..", "background.js"), "utf8");
 const google = (text) => [[[text, "source"]], null, "auto"];
@@ -16,13 +17,13 @@ function fixture(options = {}) {
   const requests = [];
   const stored = { openchatSettings: options.settings || {}, ...options.stored };
   const context = vm.createContext({
-    URL, URLSearchParams, AbortController, setTimeout: options.timer || setTimeout, clearTimeout,
+    URL, URLSearchParams, AbortController, TextEncoder, crypto: webcrypto, setTimeout: options.timer || setTimeout, clearTimeout,
     chrome: {
       runtime: {
         onMessage: { addListener(value) { listener = value; } },
         onInstalled: { addListener() {} },
       },
-      storage: { onChanged: { addListener(fn) { onChanged = fn; } }, local: {
+      storage: { session: options.session, onChanged: { addListener(fn) { onChanged = fn; } }, local: {
         async get(key) { return { [key]: stored[key] }; },
         async set(values) {
           Object.assign(stored, values);
@@ -277,6 +278,160 @@ test("private draft reuse is bounded and respects locale, price, glossary and cr
   assert.equal(stats.temporary, 48);
   assert.equal(stats.size, 0);
   assert.equal(await quote(300), "Quote 56: 300 USD");
+});
+
+function sessionFixture() {
+  const data = {};
+  const writes = [];
+  return {
+    data, writes,
+    async get(key) { return { [key]: data[key] }; },
+    async set(values) { Object.assign(data, values); writes.push(values); },
+    async remove(key) { delete data[key]; },
+  };
+}
+
+const glossarySettings = (apiKey = "test-api-key") => ({
+  engine: "relay", translationGuidance: "Custom glossary", useChatContext: true, allowFallback: false,
+  apiSettings: { relay: { apiKey, baseUrl: "https://relay.example/v1", model: "sample" } },
+});
+const glossaryItem = { text: "Check the clasp", source: "en", target: "zh-CN" };
+const sessionBatch = () => new Promise((resolve) => setTimeout(resolve, 100));
+
+test("a context-free glossary translation survives a worker restart and respects new settings", async () => {
+  const session = sessionFixture();
+  const settings = { ...glossarySettings(), engine: "gemini", apiSettings: { gemini: { apiKey: "test-api-key" } } };
+  const gemini = (text) => ({ candidates: [{ content: { parts: [{ text }] } }] });
+  const page = fixture({ session, settings, respond: () => gemini("请检查表扣") });
+  assert.equal((await page.translate([glossaryItem])).translations[0], "请检查表扣");
+  assert.equal(session.writes.length, 0);
+  await sessionBatch();
+  assert.equal(session.writes.length, 1);
+  assert.doesNotMatch(JSON.stringify(session.data), /test-api-key|relay\.example|Custom glossary|Check the clasp/);
+  assert.equal(page.stored.openchatTranslationCache, undefined);
+
+  const resumed = fixture({ session, settings, respond: () => gemini("新译文") });
+  assert.equal((await resumed.send({ type: "cacheStats" })).temporary, 1);
+  assert.equal((await resumed.translate([glossaryItem])).translations[0], "请检查表扣");
+  assert.equal(resumed.requests.length, 0);
+  resumed.changeSettings({ ...settings, translationGuidance: "Updated glossary" });
+  assert.equal((await resumed.translate([glossaryItem])).translations[0], "新译文");
+  assert.equal(resumed.requests.length, 1);
+  assert.equal((await resumed.send({ type: "clearCache" })).ok, true);
+  assert.deepEqual(session.data, {});
+});
+
+test("session entries share the private count and character budgets", async () => {
+  const session = sessionFixture();
+  const page = fixture({ session, settings: glossarySettings(), respond: ({ init }) =>
+    completion(JSON.parse(init.body).messages[1].content.includes("oversized") ? "译".repeat(2400) : "译文") });
+  const items = Array.from({ length: 49 }, (_, index) => ({ ...glossaryItem, text: "Check clasp " + index }));
+  await page.translate(items.slice(0, 24));
+  await page.translate(items.slice(24));
+  assert.equal((await page.translate([{ ...glossaryItem, text: "oversized" }])).ok, true);
+  await sessionBatch();
+  assert.equal(session.writes.length, 1);
+  const stored = Object.entries(session.data.openchatGlossarySession);
+  assert.equal(stored.length, 48);
+  assert.ok(stored.every(([key, value]) => key.length + value.length <= 2400));
+  assert.equal((await page.send({ type: "cacheStats" })).temporary, 48);
+});
+
+test("history, sensitive addresses and credentials stay out of session storage", async () => {
+  const session = sessionFixture();
+  const settings = glossarySettings();
+  const page = fixture({ session, settings, respond: ({ init }) =>
+    completion(JSON.parse(JSON.parse(init.body).messages[1].content).message) });
+  for (const item of [
+    { ...glossaryItem, context: [{ role: "customer", text: "Private history" }] },
+    { ...glossaryItem, text: "Do not share test-api-key" },
+    { ...glossaryItem, text: "Open https://example.test/?private=yes" },
+    { ...glossaryItem, text: "a".repeat(161) },
+  ]) assert.equal((await page.translate([item])).ok, true);
+  for (const baseUrl of ["https://relay.example/v1?secret=token", "https://user:secret@relay.example/v1", "https://relay.example/v1#secret"]) {
+    page.changeSettings({ ...settings, apiSettings: { relay: { ...settings.apiSettings.relay, baseUrl } } });
+    await page.translate([glossaryItem]);
+  }
+  for (const value of ["译文 test-api-key", glossaryItem.text, "术语：" + settings.translationGuidance]) {
+    const echoed = fixture({ session, settings, respond: () => completion(value) });
+    assert.equal((await echoed.translate([glossaryItem])).ok, true);
+  }
+  await sessionBatch();
+  assert.deepEqual(session.data, {});
+});
+
+test("credential changes isolate pending session writes and reads", async () => {
+  const session = sessionFixture();
+  const set = session.set;
+  let releaseWrite;
+  const writing = new Promise((resolve) => {
+    session.set = (values) => new Promise((release) => {
+      releaseWrite = async () => { await set(values); release(); };
+      resolve();
+    });
+  });
+  const page = fixture({ session, settings: glossarySettings(), respond: () => completion("旧译文") });
+  assert.equal((await page.translate([glossaryItem])).translations[0], "旧译文");
+  await writing;
+  page.changeSettings(glossarySettings("replacement-key"));
+  await releaseWrite();
+  await sessionBatch();
+  assert.deepEqual(session.data, {});
+
+  let releaseRead;
+  session.get = () => new Promise((resolve) => { releaseRead = resolve; });
+  const resumed = fixture({ session, settings: glossarySettings("replacement-key"), respond: () => google("普通译文") });
+  const pending = resumed.translate([glossaryItem]);
+  await new Promise(setImmediate);
+  assert.equal((await resumed.translate([{ ...glossaryItem, engine: "google" }])).translations[0], "普通译文");
+  assert.equal((await resumed.send({ type: "clearCache" })).ok, true);
+  releaseRead(session.writes[0]);
+  assert.equal((await pending).ok, false);
+  assert.equal(resumed.requests.length, 1);
+});
+
+test("a failed session removal cannot restore an old credential's result after restart", async () => {
+  const session = sessionFixture();
+  const page = fixture({ session, settings: glossarySettings(), respond: () => completion("旧译文") });
+  await page.translate([glossaryItem]);
+  await sessionBatch();
+  session.remove = async () => { throw new Error("remove unavailable"); };
+  page.changeSettings(glossarySettings("updated-key"));
+  await new Promise(setImmediate);
+  assert.equal(session.writes.length, 1);
+  const resumed = fixture({ session, stored: page.stored, respond: () => completion("新译文") });
+  assert.equal((await resumed.translate([glossaryItem])).translations[0], "新译文");
+  assert.equal(resumed.requests.length, 1);
+});
+
+test("clearing while a cache count is loading never reports stale entries", async () => {
+  const session = sessionFixture();
+  let reply;
+  session.get = () => new Promise((resolve) => { reply = resolve; });
+  const page = fixture({ session });
+  await page.translate([glossaryItem]);
+  const stats = page.send({ type: "cacheStats" });
+  await new Promise(setImmediate);
+  assert.equal((await page.send({ type: "clearCache" })).ok, true);
+  reply({});
+  assert.equal((await stats).size, 0);
+});
+
+test("failed session storage falls back to worker memory and failed clear is reported", async () => {
+  const session = sessionFixture();
+  session.get = async () => { throw new Error("read unavailable"); };
+  session.remove = async () => { throw new Error("remove unavailable"); };
+  const page = fixture({ session, settings: glossarySettings(), respond: () => completion("译文") });
+  for (let attempt = 0; attempt < 2; attempt++) assert.equal((await page.translate([glossaryItem])).translations[0], "译文");
+  assert.equal(page.requests.length, 1);
+  assert.equal((await page.send({ type: "clearCache" })).ok, false);
+  const failedWrite = sessionFixture();
+  failedWrite.set = async () => { throw new Error("write unavailable"); };
+  const writer = fixture({ session: failedWrite, settings: glossarySettings(), respond: () => completion("译文") });
+  assert.equal((await writer.translate([glossaryItem])).ok, true);
+  await sessionBatch();
+  assert.equal((await writer.translate([glossaryItem])).translations[0], "译文");
+  assert.equal(writer.requests.length, 1);
 });
 
 test("fallback sends only the protected current message and can be disabled", async () => {

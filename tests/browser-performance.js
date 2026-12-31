@@ -747,6 +747,112 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     assert(visible(source), "Disabling the extension left original messages hidden");
   }, { delayed: true, settings: { showOriginal: false } });
 
+  if (stylesheet) await check("display switch and popup sync reuse the translation and preserve a pending draft", async (page) => {
+    const single = page.doc.querySelector(".wst-mode-single");
+    const dual = page.doc.querySelector(".wst-mode-dual");
+    const message = page.addMessage("mode");
+    const original = message.querySelector("span");
+    const visible = (node) => node.getClientRects().length > 0;
+    await wait();
+    page.replies.shift()();
+    await wait(0);
+    const scans = page.metrics.documentScans;
+    const draft = page.doc.querySelector("[contenteditable]");
+    draft.textContent = "先别发货";
+    page.doc.querySelector(".wst-compose-action").click();
+    single.click();
+    await wait(0);
+    assert(page.stored.openchatShowOriginal === false && single.getAttribute("aria-pressed") === "true", "Single mode was not saved or selected");
+    assert(!visible(original) && !visible(message.querySelector(".wst-translation-label")) && visible(message.querySelector(".wst-translation-text")), "Single mode has extra text");
+    assert(!visible(message.querySelector(".wst-message-action")), "Floating control overlaps the translated bubble");
+    page.changeSettings({ fontSize: 15, showOriginal: true });
+    assert(!visible(original), "An unrelated settings save undid the display choice");
+    page.replies.shift()();
+    await wait();
+    assert(draft.textContent === "测试译文", "Switch lost the pending draft");
+    dual.click();
+    await wait(0);
+    assert(visible(original) && visible(message.querySelector(".wst-translation-label")) && page.stored.openchatShowOriginal === true, "Bilingual mode did not restore both versions");
+    page.chrome.storage.local.set({ openchatShowOriginal: false }, () => {});
+    assert(!visible(original) && dual.getAttribute("aria-pressed") === "false", "Popup and toolbar are out of sync");
+    page.doc.querySelector(".wst-compose-action").click();
+    await wait();
+    assert(draft.textContent === "先别发货" && page.requests.length === 2 && page.metrics.documentScans === scans, "Switch retriggered work or lost draft restoration");
+  }, { delayed: true });
+
+  await check("rapid toolbar changes keep the last choice across a delayed storage write", async (page) => {
+    const local = page.chrome.storage.local;
+    const write = local.set;
+    const pending = [];
+    local.set = (value, done) => pending.push(() => write(value, done));
+    const dual = page.doc.querySelector(".wst-mode-dual");
+    const single = page.doc.querySelector(".wst-mode-single");
+    for (let i = 0; i < 20; i++) {
+      single.click();
+      dual.click();
+    }
+    while (pending.length) {
+      pending.shift()();
+      await wait(0);
+      assert(dual.getAttribute("aria-pressed") === "true", "An older write overrode the latest click");
+    }
+    assert(page.stored.openchatShowOriginal === true && !page.requests.length, "Last click was dropped or triggered translation");
+  });
+
+  if (stylesheet) await check("single mode rechecks links on reused nodes even when text is unchanged", async (page) => {
+    const message = page.addMessage("reuse");
+    const source = message.querySelector("span");
+    await wait();
+    assert(!source.getClientRects().length, "Fixture needs a translated plain message");
+    source.innerHTML = 'Hello <a href="https://example.com">reuse</a>';
+    await wait();
+    assert(source.querySelector("a").getClientRects().length && page.requests.length === 1, "Linkification hid a link or retranslated it");
+    source.textContent = "Hello reuse";
+    await wait();
+    assert(!source.getClientRects().length, "Plain text did not return to translation-only mode");
+    message.dataset.id = "false_testchat_new";
+    source.innerHTML = 'Check <a href="https://example.com">details</a>';
+    await wait();
+    assert(source.querySelector("a").getClientRects().length && message.querySelector(".wst-translation-text")?.textContent.includes("Check details"),
+      "A recycled bubble hid the new link or retained a stale translation");
+  }, { echo: true, settings: { showOriginal: false } });
+
+  if (stylesheet) await check("replacing bubble children restores controls without undoing manual dismissal", async (page) => {
+    const message = page.addMessage("rebuild");
+    await wait();
+    message.innerHTML = '<span class="selectable-text">Hello rebuild</span>';
+    await wait();
+    assert(message.querySelectorAll(".wst-message-action").length === 1 && message.querySelectorAll(".wst-translation-text").length === 1,
+      "Replacement removed translation or control");
+    message.querySelector(".wst-translation-action").click();
+    await wait();
+    message.dispatchEvent(new page.win.Event("pointerover", { bubbles: true }));
+    await wait();
+    assert(!message.querySelector(".wst-translation-row") && message.querySelector(".selectable-text").getClientRects().length,
+      "Hover undid manual dismissal");
+  }, { settings: { showOriginal: false } });
+
+  if (stylesheet) await check("single mode preserves interactive text and fallback attribution", async (page) => {
+    const message = page.addMessage("linked");
+    message.querySelector("span").insertAdjacentHTML("beforeend", ' <a href="https://example.com">Details</a>');
+    await wait();
+    assert(message.querySelector("a").getClientRects().length, "Link was hidden");
+    const label = message.querySelector(".wst-translation-label");
+    assert(label.getClientRects().length && label.textContent.includes("备用"), "Fallback was not disclosed");
+    assert(page.doc.querySelector(".wst-mode-single").getAttribute("aria-pressed") === "true", "Saved preference not restored");
+  }, { provider: "google", settings: { engine: "relay", showOriginal: true }, stored: { openchatShowOriginal: false } });
+
+  if (stylesheet) await check("single mode leaves failed messages readable and reports a denied mode save", async (page) => {
+    const message = page.addMessage("failed");
+    await wait();
+    page.chrome.storage.local.set = () => Promise.reject(new Error("Unavailable"));
+    page.doc.querySelector(".wst-mode-dual").click();
+    await wait(0);
+    assert(page.doc.querySelector(".wst-compose-status")?.dataset.error === "true", "No notice when saving failed");
+    assert(page.doc.querySelector(".wst-mode-single").getAttribute("aria-pressed") === "true", "Failed write changed active mode");
+    assert(message.querySelector(".selectable-text").getClientRects().length && !message.querySelector(".wst-translation-row"), "Failed translation hid the original");
+  }, { failure: true, settings: { showOriginal: false } });
+
   await check("videos, voice notes, files and QR bubbles have no translation controls", async (page) => {
     const examples = [
       '<video></video><div data-pre-plain-text="clip"><span dir="auto">00:25</span><span dir="auto">140 KB</span></div>',
@@ -1009,10 +1115,11 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     page.changeSettings({ apiSettings: { relay: { model: "other" } } });
     await wait();
     assert(page.requests.length === 3, "A change to glossary or model reused an outdated translation");
-    page.changeSettings({ fontSize: 16 });
+    page.changeSettings({ fontSize: 16, translationColor: "#b63548" });
     await wait();
     assert(page.requests.length === 3, "Style edits retransmitted the chat");
     assert(message.querySelector(".wst-translation-row").style.getPropertyValue("--wst-size") === "16px", "Font size did not update");
+    if (stylesheet) assert(page.win.getComputedStyle(message.querySelector(".wst-translation-row")).borderInlineStartColor === "rgb(182, 53, 72)", "Custom accent was discarded");
   }, { settings: { engine: "relay" } });
 
   await check("failed automatic translations do not retry on every hover", async (page) => {
@@ -1047,7 +1154,7 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
       return doc.elementFromPoint(x + width / 2, y + height / 2);
     };
     const blocked = controls.filter((control) => hit(control) !== control);
-    assert(controls.length === 3 && !blocked.length, "Blocked controls: " + blocked.map((control) => control.className).join(", "));
+    assert(controls.length === 5 && !blocked.length, "Blocked controls: " + blocked.map((control) => control.className).join(", "));
     const row = toolbar.getBoundingClientRect();
     assert(row.top >= doc.querySelector("main").getBoundingClientRect().bottom &&
       row.bottom === doc.querySelector("footer").getBoundingClientRect().top, "Toolbar is not between the messages and composer");
@@ -1079,6 +1186,29 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     }
   });
 
+  if (stylesheet) await check("draft feedback keeps the action button in place at different chat widths", async ({ doc, win, requests }) => {
+    const action = doc.querySelector(".wst-compose-action");
+    const composer = doc.querySelector("[contenteditable]");
+    win.frameElement.style.height = "400px";
+    for (const width of [900, 560, 320]) {
+      win.frameElement.style.width = width + "px";
+      composer.textContent = "先别发货";
+      composer.dispatchEvent(new win.Event("input", { bubbles: true }));
+      const before = action.getBoundingClientRect();
+      action.click();
+      await wait(0);
+      const after = action.getBoundingClientRect();
+      assert(doc.querySelector(".wst-compose-status")?.getClientRects().length, "No draft feedback");
+      assert(before.top === after.top && before.left === after.left, "Draft controls moved at " + width);
+      assert(doc.documentElement.scrollWidth <= width, "Draft feedback overflow at " + width);
+    }
+    assert(requests.length === 3, "Each new draft should have been translated once");
+  }, { layoutCSS: `
+    body { display:flex; flex-direction:column; height:100vh; margin:0 }
+    main { flex:1 }
+    footer { height:26px }
+  ` });
+
   await check("a pending draft cannot overwrite text edited by the user", async (page) => {
     const composer = page.doc.querySelector("[contenteditable]");
     composer.textContent = "Original draft";
@@ -1101,6 +1231,21 @@ globalThis.runOpenChatPerformanceTests = async function (source, stylesheet = ""
     await wait(350);
     assert(composer.textContent === "Original draft", "Old chat's translation was written after switching contact");
   }, { delayed: true });
+
+  await check("switching contacts during beforeinput stops native replacement and sending", async (page) => {
+    const composer = page.doc.querySelector("[contenteditable]");
+    composer.parentElement.insertAdjacentHTML("beforeend", '<button data-testid="send">Send</button>');
+    let sends = 0;
+    composer.parentElement.querySelector("button").addEventListener("click", () => sends++);
+    composer.textContent = "First draft";
+    composer.addEventListener("beforeinput", () => {
+      page.doc.querySelector("header").dataset.id = "another@c.us";
+      composer.textContent = "Other draft";
+    }, { once: true });
+    composer.dispatchEvent(new page.win.KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true }));
+    await wait();
+    assert(composer.textContent === "Other draft" && !sends && page.requests.length === 1, "Old draft crossed contacts");
+  }, { settings: { sendAfterTranslate: true } });
 
   await check("a pending draft cannot write after disabling translation", async (page) => {
     const composer = page.doc.querySelector("[contenteditable]");

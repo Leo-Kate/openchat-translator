@@ -1,16 +1,16 @@
 .wst-translation-row {
   align-items: flex-start;
-  animation: wst-enter 180ms ease-out both;
-  border-left: 2px solid var(--wst-color, #2563eb);
-  color: var(--wst-color, #2563eb);
+  animation: wst-enter 90ms ease-out both;
+  border-inline-start: 2px solid var(--wst-color, #2563eb);
+  /* Blend with the chat's foreground so the same accent works on dark bubbles. */
+  color: color-mix(in srgb, var(--wst-color, #2563eb) 52%, var(--primary, currentColor));
   display: flex;
   font-size: var(--wst-size, 13px);
   gap: 8px;
-  line-height: 1.35;
-  margin-top: 4px;
+  line-height: 1.5;
+  margin-top: 5px;
   max-width: 34rem;
   padding: 3px 6px 3px 8px;
-  transition: opacity 160ms ease, transform 160ms ease;
 }
 
 .wst-translation-row.wst-leaving {
@@ -22,6 +22,18 @@ html[data-openchat-translator="on"][data-wst-hide-original="true"]
   [data-wst-message]:has(.wst-translation-row[data-wst-translation]) [data-wst-original] {
   display: none;
 }
+
+/* Keep translated text in the bubble's own foreground, even in dark chats. */
+html[data-wst-hide-original="true"] .wst-translation-row[data-wst-translation] {
+  animation: none;
+  border: 0;
+  color: inherit;
+  margin: 0;
+  padding: 0;
+}
+
+html[data-wst-hide-original="true"] .wst-translation-label:not([data-fallback]) { display: none; }
+html[data-wst-hide-original="true"] .wst-translation-action { color: inherit; background: transparent; }
 
 .wst-translation-row[data-error="true"] {
   background: #fff1f2;
@@ -39,36 +51,38 @@ html[data-openchat-translator="on"][data-wst-hide-original="true"]
 }
 
 .wst-translation-label {
-  color: color-mix(in srgb, var(--wst-color, #2563eb) 70%, #64748b);
+  align-self: baseline;
+  color: inherit;
   flex: 0 1 auto;
   max-width: 38%;
   overflow-wrap: anywhere;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: .04em;
-  text-transform: uppercase;
+  font-size: 11px;
+  font-weight: 600;
 }
 
 .wst-translation-action {
   align-items: center;
-  background: color-mix(in srgb, var(--wst-color, #2563eb) 10%, transparent);
+  background: color-mix(in srgb, currentColor 10%, transparent);
   border: 0;
   border-radius: 999px;
-  color: var(--wst-color, #2563eb);
+  color: inherit;
   cursor: pointer;
   display: inline-flex;
   flex-shrink: 0;
-  font: 700 11px/1 system-ui, sans-serif;
-  height: 19px;
+  font: 500 16px/1 system-ui, sans-serif;
+  height: 22px;
   justify-content: center;
   margin-left: auto;
   opacity: .72;
   padding: 0;
   transition: opacity 140ms ease, transform 140ms ease;
-  width: 19px;
+  width: 22px;
 }
 
 .wst-translation-action:hover { opacity: 1; transform: scale(1.08); }
+@media (hover: hover) and (pointer: fine) {
+  [data-wst-message]:not(:hover) .wst-translation-action:not(:focus-visible) { opacity: 0; pointer-events: none; }
+}
 
 .wst-message-action {
   align-items: center;
@@ -82,86 +96,133 @@ html[data-openchat-translator="on"][data-wst-hide-original="true"]
   font: 700 11px/1 system-ui, sans-serif;
   height: 22px;
   justify-content: center;
-  opacity: 0;
   position: absolute;
   right: 4px;
   top: 4px;
-  transform: translateY(-3px);
   transition: opacity 150ms ease, transform 150ms ease;
   width: 22px;
   z-index: 2;
 }
 
-[data-wst-message]:hover .wst-message-action,
-.wst-message-action:focus-visible { opacity: 1; transform: translateY(0); }
-
-.wst-compose-action,
-.wst-chat-toggle,
-.wst-reply-select {
-  border: 1px solid transparent;
-  border-radius: 6px;
-  cursor: pointer;
-  font: 600 11px/1.2 system-ui, sans-serif;
-  min-height: 28px;
-  padding: 0 8px;
-  white-space: nowrap;
+@media (hover: hover) and (pointer: fine) {
+  [data-wst-message]:not(:hover) .wst-message-action:not(:focus-visible) {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(-3px);
+  }
 }
-
-.wst-compose-action { background: #2563eb; color: #fff; }
-.wst-compose-action:hover:not(:disabled) { background: #1d4ed8; }
-
-.wst-chat-toggle,
-.wst-reply-select {
-  background: var(--panel-background, #fff);
-  border-color: color-mix(in srgb, currentColor 26%, transparent);
-  color: inherit;
-}
-
-.wst-chat-toggle:hover:not(:disabled) { border-color: currentColor; }
-.wst-chat-toggle[data-muted="true"] { background: #eff6ff; border-color: #93c5fd; color: #1e40af; }
-.wst-compose-tools :is(button, select):disabled { cursor: default; opacity: .65; }
-.wst-compose-tools :is(button, select):focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
-
-.wst-reply-language {
-  align-items: center;
-  display: flex;
-  flex: 0 0 auto;
-  font: 600 11px/1.2 system-ui, sans-serif;
-  gap: 4px;
-}
-
-.wst-reply-language > span { flex: none; white-space: nowrap; }
-.wst-reply-select { appearance: auto; width: auto; max-width: 174px; padding: 0 4px; }
+[data-wst-message]:has(.wst-translation-row[data-wst-translation]) > .wst-message-action { display: none; }
 
 .wst-compose-tools {
+  --wst-panel: var(--panel-background, #fff);
+  --wst-ink: var(--primary, #0f172a);
+  --wst-line: color-mix(in srgb, var(--wst-ink) 16%, transparent);
+  --wst-tint: color-mix(in srgb, var(--wst-ink) 7%, transparent);
   align-items: center;
-  background: var(--panel-background, #fff);
+  background: var(--wst-panel);
+  border-top: 1px solid var(--wst-line);
   box-sizing: border-box;
-  color: var(--primary, #0f172a);
+  color: var(--wst-ink);
+  container: wst-toolbar / inline-size;
   display: flex;
   flex: 0 0 auto;
   flex-wrap: wrap;
-  gap: 6px;
-  justify-content: flex-start;
-  min-height: 34px;
-  padding: 3px 8px;
+  font: 500 12px/1.4 system-ui, sans-serif;
+  gap: 6px 14px;
+  justify-content: space-between;
+  padding: 6px 12px;
   /* Match the composer layer above the chat wallpaper. */
   position: relative;
   width: 100%;
   z-index: 2;
 }
 
-.wst-compose-tools > button { flex: 0 0 auto; }
-.wst-compose-tools > [hidden] { display: none; }
+.wst-draft-tools, .wst-reading-tools, .wst-display-mode, .wst-reply-language {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wst-draft-tools { flex: 1 1 auto; }
+.wst-reading-tools { flex-wrap: wrap; margin-inline-start: auto; }
+
+.wst-compose-action,
+.wst-chat-toggle,
+.wst-display-mode button,
+.wst-reply-select {
+  align-items: center;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  box-sizing: border-box;
+  cursor: pointer;
+  display: inline-flex;
+  font: 600 12px/1.4 system-ui, sans-serif;
+  gap: 5px;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 10px;
+  transition: background 120ms ease, border-color 120ms ease;
+  white-space: nowrap;
+}
+
+.wst-compose-action { background: #2563eb; box-shadow: 0 1px 3px #1d4ed826; color: #fff; flex: none; }
+.wst-compose-action:hover:not(:disabled) { background: #1d4ed8; }
+/* Lucide Languages, bundled under the terms in THIRD_PARTY_NOTICES.txt. */
+.wst-compose-action::before {
+  background: currentColor;
+  content: "";
+  height: 16px;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1m14 20-5-10-5 10M14 18h6'/%3E%3C/svg%3E") center / contain no-repeat;
+  width: 16px;
+}
+
+.wst-chat-toggle,
+.wst-reply-select {
+  background: var(--wst-panel);
+  border-color: var(--wst-line);
+  color: inherit;
+}
+
+.wst-chat-toggle::before { border-inline: 2px solid; content: ""; height: 10px; width: 3px; box-sizing: content-box; }
+.wst-chat-toggle[data-muted="true"] { background: #eff6ff; border-color: #93c5fd; color: #1e40af; }
+.wst-chat-toggle[data-muted="true"]::before { border: 5px solid transparent; border-left: 8px solid; border-right: 0; height: 0; width: 0; }
+.wst-chat-toggle:hover:not(:disabled), .wst-reply-select:hover { border-color: currentColor; }
+.wst-display-mode { background: var(--wst-tint); border-radius: 9px; gap: 2px; padding: 3px; }
+.wst-display-mode button { background: transparent; border-radius: 6px; color: inherit; min-height: 26px; }
+.wst-display-mode button:hover { background: var(--wst-tint); }
+.wst-display-mode button[aria-pressed="true"] { background: #fff; box-shadow: 0 1px 4px #0f172a24; color: #1d4ed8; }
+.wst-compose-tools [hidden] { display: none; }
+.wst-compose-tools :is(button, select):disabled { cursor: default; opacity: .65; }
+.wst-compose-tools :is(button, select):focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
+
+.wst-reply-language > span { flex: none; white-space: nowrap; }
+.wst-reply-select { appearance: auto; width: auto; min-width: 0; max-width: 154px; padding: 0 6px; }
+
 html[data-openchat-translator="off"] :is(.wst-compose-tools, .wst-message-action, .wst-translation-row) { display: none; }
 
 .wst-compose-status {
-  animation: wst-enter 160ms ease-out both;
-  font: 11px/1.3 system-ui, sans-serif;
+  animation: wst-enter 90ms ease-out both;
+  flex: 1 0 100%;
+  font: 12px/1.4 system-ui, sans-serif;
+  order: -1;
   overflow-wrap: anywhere;
 }
 
 .wst-compose-status[data-error="true"] { background: #fff1f2; border-radius: 4px; color: #9f1239; padding: 3px 5px; }
+
+/* Keep the controls anchored when the draft status appears or disappears. */
+@container wst-toolbar (min-width: 760px) {
+  .wst-draft-tools { flex-grow: 0; }
+  .wst-compose-status { flex: 1 1 0; min-width: 0; order: 0; }
+  .wst-reading-tools { order: 1; }
+}
+
+@container wst-toolbar (max-width: 510px) {
+  .wst-draft-tools, .wst-reading-tools { flex-basis: 100%; justify-content: space-between; }
+  .wst-reply-language, .wst-reply-select { flex: 1; }
+  .wst-reply-select { max-width: none; }
+}
 
 .wst-reload-notice {
   align-items: center;

@@ -29,6 +29,9 @@ const DEFAULTS = {
 
 const CACHE_KEY = "openchatTranslationCache";
 const CACHE_VERSION = "v052";
+const SESSION_CACHE_KEY = "openchatGlossarySession";
+const SESSION_GENERATION = "openchatSessionGeneration";
+const SESSION_KEY_PREFIX = CACHE_VERSION + ":session:";
 const SETTINGS_KEY = "openchatSettings";
 const MAX_CACHE = 500;
 const MAX_CACHE_CHARS = 500000;
@@ -44,6 +47,10 @@ let loadingCache = null;
 let cacheChars = 0;
 let cacheRevision = 0;
 const privateCache = new Map();
+let sessionCacheReady;
+let sessionPrefix = SESSION_KEY_PREFIX;
+let sessionWrites = Promise.resolve();
+let scheduledSessionSave = -1;
 const inFlightTranslations = new Map();
 const providerCooldowns = new Map();
 const plainGrokOrigins = new Set();
@@ -105,6 +112,70 @@ function rememberTranslation(key, value) {
   }
 }
 
+function loadSessionCache() {
+  if (!sessionCacheReady) {
+    const revision = cacheRevision;
+    sessionCacheReady = (async () => {
+      try {
+        if (!chrome.storage.session) return false;
+        const [stored, local] = await Promise.all([
+          chrome.storage.session.get(SESSION_CACHE_KEY), chrome.storage.local.get(SESSION_GENERATION),
+        ]);
+        if (!stored || revision !== cacheRevision) return false;
+        sessionPrefix = SESSION_KEY_PREFIX + (local[SESSION_GENERATION] || "");
+        const space = MAX_PRIVATE_ENTRIES - privateCache.size;
+        if (space > 0) {
+          for (const [key, value] of Object.entries(stored[SESSION_CACHE_KEY] || {}).slice(-space)) {
+            if (key.startsWith(sessionPrefix) && typeof value === "string" && key.length + value.length <= MAX_PRIVATE_ENTRY_CHARS) {
+              privateCache.set(key, value);
+            }
+          }
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+  }
+  return sessionCacheReady;
+}
+
+async function sessionTranslationKey(key) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+  return sessionPrefix + Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function scheduleSessionSave() {
+  const revision = cacheRevision;
+  if (scheduledSessionSave === revision) return;
+  scheduledSessionSave = revision;
+  const batch = new Promise((resolve) => setTimeout(resolve, 75));
+  sessionWrites = sessionWrites.then(async () => {
+    await batch;
+    if (revision !== cacheRevision) return;
+    scheduledSessionSave = -1;
+    const entries = [...privateCache].filter(([key]) => key.startsWith(SESSION_KEY_PREFIX));
+    await chrome.storage.session.set({ [SESSION_CACHE_KEY]: Object.fromEntries(entries) });
+  }).catch(() => {});
+}
+
+function rememberPrivateTranslation(key, value) {
+  privateCache.set(key, value);
+  let evicted;
+  if (privateCache.size > MAX_PRIVATE_ENTRIES) {
+    evicted = privateCache.keys().next().value;
+    privateCache.delete(evicted);
+  }
+  if (key.startsWith(SESSION_KEY_PREFIX) || evicted?.startsWith(SESSION_KEY_PREFIX)) scheduleSessionSave();
+}
+
+function containsSessionPrivateValue(value, apiSettings) {
+  return /:\/\/|\bwww\./i.test(value) || Object.values(apiSettings).some(({ apiKey }) => {
+    const credential = typeof apiKey === "string" && apiKey.trim();
+    return credential && value.includes(credential);
+  });
+}
+
 let saveTimer = null;
 function clearCache() {
   clearTimeout(saveTimer);
@@ -112,7 +183,16 @@ function clearCache() {
   cache = new Map();
   privateCache.clear();
   cacheChars = 0;
-  return chrome.storage.local.remove(CACHE_KEY);
+  // Even a failed session removal must not make stale entries reusable after a worker restart.
+  const generation = crypto.randomUUID() + ":";
+  sessionPrefix = SESSION_KEY_PREFIX + generation;
+  const cleared = sessionWrites.then(() => Promise.all([
+    chrome.storage.local.set({ [SESSION_GENERATION]: generation }),
+    chrome.storage.session?.remove(SESSION_CACHE_KEY),
+  ]));
+  sessionWrites = cleared.catch(() => {});
+  sessionCacheReady = cleared.then(() => Boolean(chrome.storage.session), () => false);
+  return Promise.all([chrome.storage.local.remove(CACHE_KEY), cleared]);
 }
 
 // Rotate in-flight work and discard cached results without deriving a key from credentials.
@@ -121,7 +201,7 @@ chrome.storage.onChanged?.addListener((changes, area) => {
   if (area !== "local" || !change) return;
   const key = (settings, provider) => settings?.apiSettings?.[provider]?.apiKey || "";
   if (Object.keys(DEFAULT_API_SETTINGS).some((provider) => key(change.oldValue, provider) !== key(change.newValue, provider))) {
-    clearCache();
+    clearCache().catch(() => {});
   }
 });
 
@@ -578,12 +658,13 @@ async function translateMany(items) {
     const source = item.source || settings.sourceLang;
     const target = item.target || settings.targetLang;
     const engine = item.engine || settings.engine;
-    const providerConfig = settings.apiSettings?.[engine] || {};
+    const providerConfig = normalizeProviderConfig(engine, settings.apiSettings?.[engine] || {});
     const hints = translationHints(settings, item, engine);
     const allowFallback = settings.allowFallback !== false;
     const variant = [providerConfig.baseUrl, providerConfig.endpoint, providerConfig.model, allowFallback, hints];
     const key = cacheKey(text, source, target, engine, variant);
-    const privateInput = hints?.context.length || hints?.glossary || /[?@#]/.test(providerConfig.baseUrl || providerConfig.endpoint || "");
+    const privateEndpoint = [providerConfig.baseUrl, providerConfig.endpoint].some((url) => /[?@#]/.test(url || ""));
+    const privateInput = hints?.context.length || hints?.glossary || privateEndpoint;
     const results = privateInput ? privateCache : currentCache;
     if (results.has(key)) {
       return { text: results.get(key), provider: engine };
@@ -591,30 +672,29 @@ async function translateMany(items) {
     const pendingKey = `translation:${revision}:${key}`;
     if (inFlightTranslations.has(pendingKey)) return inFlightTranslations.get(pendingKey);
     if (inFlightTranslations.size >= MAX_PENDING_TRANSLATIONS) throw new Error("翻译任务繁忙，请稍后重试");
-    const request = translateOne({
-      text,
-      source,
-      target,
-      engine,
-      apiSettings: settings.apiSettings,
-      hints,
-      allowFallback,
-    })
-      .then((translated) => {
-        if (revision !== cacheRevision || translated.provider !== engine) return translated;
-        // Never persist history, glossaries or private endpoint parameters.
-        if (privateInput) {
-          if (key.length + translated.text.length <= MAX_PRIVATE_ENTRY_CHARS) {
-            privateCache.set(key, translated.text);
-            if (privateCache.size > MAX_PRIVATE_ENTRIES) privateCache.delete(privateCache.keys().next().value);
-          }
-        } else {
-          rememberTranslation(key, translated.text);
-          scheduleCacheSave();
+    const request = (async () => {
+      let sessionKey;
+      const canUseSession = hints?.glossary && !hints.context.length && !privateEndpoint && text.length <= SHORT_MESSAGE_CHARS;
+      if (canUseSession && !containsSessionPrivateValue(text, settings.apiSettings)
+        && !containsSessionPrivateValue(hints.glossary, settings.apiSettings) && await loadSessionCache()) {
+        sessionKey = await sessionTranslationKey(key).catch(() => undefined);
+      }
+      if (revision !== cacheRevision) throw new Error("翻译设置已更新，请重试");
+      if (sessionKey && privateCache.has(sessionKey)) return { text: privateCache.get(sessionKey), provider: engine };
+      const translated = await translateOne({ text, source, target, engine, apiSettings: settings.apiSettings, hints, allowFallback });
+      if (revision !== cacheRevision || translated.provider !== engine) return translated;
+      if (privateInput) {
+        if (Math.max(key.length, sessionKey?.length || 0) + translated.text.length <= MAX_PRIVATE_ENTRY_CHARS) {
+          const privateKey = sessionKey && !translated.text.includes(text) && !translated.text.includes(hints.glossary)
+            && !containsSessionPrivateValue(translated.text, settings.apiSettings) ? sessionKey : key;
+          rememberPrivateTranslation(privateKey, translated.text);
         }
-        return translated;
-      })
-      .finally(() => inFlightTranslations.delete(pendingKey));
+      } else {
+        rememberTranslation(key, translated.text);
+        scheduleCacheSave();
+      }
+      return translated;
+    })().finally(() => inFlightTranslations.delete(pendingKey));
     inFlightTranslations.set(pendingKey, request);
     return request;
   };
@@ -652,11 +732,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message?.type === "clearCache") {
-    clearCache().then(() => sendResponse({ ok: true }));
+    clearCache().then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false, error: "无法清空翻译缓存" }));
     return true;
   }
   if (message?.type === "cacheStats") {
-    loadCache().then((currentCache) => sendResponse({ ok: true, size: currentCache.size, temporary: privateCache.size }));
+    Promise.all([loadCache(), loadSessionCache()]).then(() =>
+      sendResponse({ ok: true, size: cache.size, temporary: privateCache.size }));
     return true;
   }
   if (message?.type === "testProvider") {

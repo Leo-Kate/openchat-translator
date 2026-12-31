@@ -17,7 +17,6 @@ const DEFAULTS = {
   autoTranslate: true,
   translateOutgoing: true,
   sendAfterTranslate: false,
-  showOriginal: true,
   translationColor: "#2563eb",
   fontSize: 13,
   translationGuidance: "",
@@ -60,10 +59,14 @@ const KNOWN_ORIGINS = new Set([
 const $ = (id) => document.getElementById(id);
 const AI_ENGINES = new Set(["relay", "openai", "anthropic", "gemini", "doubao", "qwen"]);
 const MAX_GUIDANCE_LENGTH = 800;
-const fields = ["enabled", "engine", "sourceLang", "targetLang", "autoDetectIncoming", "autoTranslate", "translateOutgoing", "sendAfterTranslate", "showOriginal", "translationColor", "fontSize", "translationGuidance", "useChatContext", "watchTerms", "allowFallback"];
+const fields = ["enabled", "engine", "sourceLang", "targetLang", "autoDetectIncoming", "autoTranslate", "translateOutgoing", "sendAfterTranslate", "translationColor", "fontSize", "translationGuidance", "useChatContext", "watchTerms", "allowFallback"];
 let currentSettings = { ...DEFAULTS, apiSettings: DEFAULT_API_SETTINGS };
+let storedDisplayMode;
+let displayModeRevision = 0;
+let displayModeWrite;
 let renderedProvider;
 let statusTimer;
+let cacheCleared = false;
 
 function mergeApiSettings(stored = {}) {
   return Object.fromEntries(Object.entries(DEFAULT_API_SETTINGS).map(([provider, defaults]) => [
@@ -111,8 +114,28 @@ function addConfigField(container, labelText, key, type, value) {
   container.appendChild(label);
 }
 
+function renderSummaries() {
+  const engine = $("engine");
+  const ai = AI_ENGINES.has(engine.value);
+  const quality = [];
+  if ($("watchTerms").checked) quality.push("腕表术语");
+  if (ai && $("translationGuidance").value.trim()) quality.push("自定义");
+  if (ai && $("useChatContext").checked) quality.push("前文");
+  $("qualitySummary").textContent = quality.join(" · ") || "标准";
+  $("chatSummary").textContent = $("autoTranslate").checked ? "自动翻译来信" : "手动翻译";
+  $("sizeSummary").textContent = $("fontSizeValue").value = `${$("fontSize").value}px`;
+  $("engineSummary").textContent = engine.selectedOptions[0]?.textContent || "";
+  if (engine.value === "relay") {
+    const model = [...$("providerConfig").querySelectorAll("[data-config-field]")].find((input) => input.dataset.configField === "model");
+    const family = model?.value.trim().toLowerCase().split(/[-.\d]/)[0];
+    const label = { gemini: "Gemini", grok: "Grok", claude: "Claude", gpt: "GPT", qwen: "千问", doubao: "豆包", deepseek: "DeepSeek" };
+    if (Object.hasOwn(label, family)) $("engineSummary").textContent = `${label[family]} · 中转站`;
+  }
+}
+
 function renderProviderConfig(apiSettings) {
-  const provider = $("engine").value;
+  const engine = $("engine");
+  const provider = engine.value;
   renderedProvider = provider;
   const supportsAiQuality = AI_ENGINES.has(provider);
   $("aiQualityFields").hidden = !supportsAiQuality;
@@ -126,6 +149,7 @@ function renderProviderConfig(apiSettings) {
   help.className = "provider-help";
   help.textContent = meta.help;
   container.appendChild(help);
+  renderSummaries();
 }
 
 function collectApiSettings() {
@@ -163,7 +187,33 @@ function readForm() {
   form.fontSize = Number(form.fontSize);
   form.translationGuidance = form.translationGuidance.trim().slice(0, MAX_GUIDANCE_LENGTH);
   form.apiSettings = collectApiSettings();
+  if (currentSettings.showOriginal !== undefined) form.showOriginal = currentSettings.showOriginal;
   return form;
+}
+
+function renderDisplayMode() {
+  const showOriginal = typeof storedDisplayMode === "boolean" ? storedDisplayMode : currentSettings.showOriginal !== false;
+  $("displayDual").checked = showOriginal;
+  $("displaySingle").checked = !showOriginal;
+}
+
+async function saveDisplayMode(event) {
+  const showOriginal = event.target === $("displayDual");
+  const revision = displayModeRevision;
+  const write = {};
+  displayModeWrite = write;
+  try {
+    // Dispatch before the popup can close; an older completion must not repaint a newer choice.
+    await chrome.storage.local.set({ openchatShowOriginal: showOriginal });
+    if (displayModeWrite === write && displayModeRevision === revision) storedDisplayMode = showOriginal;
+  } catch {
+    if (displayModeWrite === write) showStatus("消息显示切换失败，请重试", true);
+  } finally {
+    if (displayModeWrite === write) {
+      displayModeWrite = undefined;
+      renderDisplayMode();
+    }
+  }
 }
 
 async function sendSettingsToTab() {
@@ -220,36 +270,54 @@ function render(settings) {
     if (element.type === "checkbox") element.checked = Boolean(currentSettings[id]);
     else element.value = currentSettings[id];
   }
-  $("fontSizeValue").value = `${currentSettings.fontSize}px`;
-  $("liveDot").style.background = currentSettings.enabled ? "#22c55e" : "#94a3b8";
   renderProviderConfig(currentSettings.apiSettings);
 }
 
 async function init() {
   populateLanguages();
-  const stored = await chrome.storage.local.get("openchatSettings");
+  const stored = await chrome.storage.local.get(["openchatSettings", "openchatShowOriginal"]);
   render(stored.openchatSettings || {});
+  storedDisplayMode = stored.openchatShowOriginal;
+  renderDisplayMode();
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local" || !changes.openchatShowOriginal) return;
+    displayModeRevision++;
+    storedDisplayMode = changes.openchatShowOriginal.newValue;
+    if (!displayModeWrite) renderDisplayMode();
+  });
+  for (const id of ["displayDual", "displaySingle"]) {
+    $(id).addEventListener("change", saveDisplayMode);
+    $(id).disabled = false;
+  }
   const stats = await send({ type: "cacheStats" });
-  $("cacheStats").textContent = `缓存 ${(stats?.size || 0) + (stats?.temporary || 0)}`;
+  if (stats.ok && !cacheCleared) $("cacheStats").textContent = `缓存 ${(stats.size || 0) + (stats.temporary || 0)} 条`;
 }
 
 $("save").addEventListener("click", save);
+$("settings").addEventListener("toggle", ({ target }) => {
+  if (target.open) target.scrollIntoView({ block: "start" });
+}, true);
 $("testProvider").addEventListener("click", testProvider);
 $("engine").addEventListener("change", () => {
   currentSettings.apiSettings = collectApiSettings();
   renderProviderConfig(currentSettings.apiSettings);
 });
-$("fontSize").addEventListener("input", (event) => { $("fontSizeValue").value = `${event.target.value}px`; });
+for (const id of ["autoTranslate", "translationGuidance", "useChatContext", "watchTerms", "fontSize", "providerConfig"]) {
+  $(id).addEventListener("input", renderSummaries);
+}
 $("swapLang").addEventListener("click", () => {
   const source = $("sourceLang").value;
   const target = $("targetLang").value;
   if (source === "auto") return showStatus("自动检测语言不能交换", true);
   $("sourceLang").value = target;
   $("targetLang").value = source;
+  showStatus("语言已交换，保存后生效");
 });
 $("clearCache").addEventListener("click", async () => {
-  await send({ type: "clearCache" });
-  $("cacheStats").textContent = "缓存 0";
+  const result = await send({ type: "clearCache" });
+  if (!result.ok) return showStatus(result.error || "无法清空翻译缓存", true);
+  cacheCleared = true;
+  $("cacheStats").textContent = "缓存 0 条";
   showStatus("翻译缓存已清空");
 });
 

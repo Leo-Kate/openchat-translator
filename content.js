@@ -21,6 +21,8 @@
     temporaryReplyLanguage: "",
     replySaving: false,
     pauseSaving: false,
+    showOriginal: undefined,
+    pendingMode: undefined,
     boundComposers: new WeakSet(),
     composingComposers: new WeakSet(),
     composerDraft: null,
@@ -48,6 +50,7 @@
 
   const MUTED_CHATS_KEY = "openchatMutedChats";
   const REPLY_LANGUAGES_KEY = "openchatReplyLanguages";
+  const SHOW_ORIGINAL_KEY = "openchatShowOriginal";
   const MAX_CHAT_PREFERENCES = 200;
   const MAX_AUTO_ACTIVE = 2;
   const MAX_AUTO_QUEUE = 32;
@@ -432,7 +435,8 @@
       if (!text) continue;
       parts.push(text);
       // Keep interactive content and mixed text/metadata intact in translation-only mode.
-      if (originals && !element.querySelector(`${excludedTextSelector}, a, img, audio, video, canvas`)) originals.push(element);
+      if (originals && !element.closest("a, [role='link'], [role='button']") &&
+          !element.querySelector(`${excludedTextSelector}, a, [role='link'], [role='button'], img, audio, video, canvas`)) originals.push(element);
       anchor = element.parentElement || message;
     }
     const text = parts.join("\n");
@@ -504,15 +508,29 @@
     row.style.setProperty("--wst-size", `${state.settings.fontSize}px`);
   }
 
+  function markOriginals(message, originals = []) {
+    // WhatsApp may turn text into a link without changing the message ID or text.
+    for (const node of message.querySelectorAll("[data-wst-original]")) {
+      if (!originals.includes(node)) delete node.dataset.wstOriginal;
+    }
+    for (const node of originals) {
+      if (!node.dataset.wstOriginal) node.dataset.wstOriginal = "true";
+    }
+  }
+
   function removeTranslation(message) {
     const row = message.querySelector(":scope > .wst-translation-row, .wst-translation-row");
     if (!row) return;
+    const previous = state.scanned.get(message);
+    if (previous) previous.dismissed = true;
+    markOriginals(message);
     row.classList.add("wst-leaving");
     setTimeout(() => row.remove(), 140);
   }
 
   function showMessageError(message, anchor, description) {
     message.querySelector(".wst-translation-row")?.remove();
+    markOriginals(message);
     state.scanned.delete(message);
     const row = document.createElement("div");
     row.className = "wst-translation-row";
@@ -536,14 +554,18 @@
     const service = providerLabel(provider);
     label.textContent = service ? `${targetLabel} · ${service}` : targetLabel;
     label.title = service ? `实际引擎：${service}` : "翻译结果";
+    if (service && provider !== state.settings.engine) label.dataset.fallback = "true";
     const text = document.createElement("span");
     text.className = "wst-translation-text";
+    text.dir = "auto";
+    text.lang = target;
+    text.title = label.title;
     text.textContent = translated;
     const toggle = document.createElement("button");
     toggle.className = "wst-translation-action";
     toggle.type = "button";
-    toggle.title = "隐藏译文";
-    toggle.setAttribute("aria-label", "隐藏译文");
+    toggle.title = "隐藏译文，查看原文";
+    toggle.setAttribute("aria-label", toggle.title);
     toggle.textContent = "×";
     toggle.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -622,7 +644,7 @@
       if (text !== sourceText || messageId(message, text) !== id) return;
       if (result.ok && result.translations?.[0]) {
         state.failures.delete(message);
-        for (const node of originals) node.dataset.wstOriginal = "true";
+        markOriginals(message, originals);
         renderTranslation(message, anchor, result.translations[0], target, result.providers?.[0]);
         state.scanned.set(message, { id, source: text, target, sourceLanguage: source, engine: settings.engine, qualityRevision: state.qualityRevision });
       } else {
@@ -743,17 +765,22 @@
     if (!state.settings?.enabled || state.contextInvalidated || !(message instanceof HTMLElement) || !message.isConnected || !message.matches(messageSelector)) return;
     const parentMessage = message.parentElement?.closest(messageSelector);
     if (parentMessage && parentMessage !== message) return;
-    const { text } = messageText(message);
+    const previous = state.scanned.get(message);
+    const originals = previous && !previous.dismissed ? [] : null;
+    const { text } = messageText(message, originals);
     if (!text || !messageLanguages(message)) {
       clearMessageDecoration(message);
       return;
     }
-    const previous = state.scanned.get(message);
-    if (previous && (previous.id !== messageId(message, text) || previous.source !== text || previous.qualityRevision !== state.qualityRevision)) {
+    if (previous && (previous.id !== messageId(message, text) || previous.source !== text ||
+        previous.qualityRevision !== state.qualityRevision || (!previous.dismissed && !message.querySelector(".wst-translation-row")))) {
       message.querySelector(".wst-translation-row")?.remove();
+      markOriginals(message);
       state.scanned.delete(message);
+    } else if (originals) {
+      markOriginals(message, originals);
     }
-    if (message.dataset.wstMessage === "true") {
+    if (message.dataset.wstMessage === "true" && message.querySelector(".wst-message-action")) {
       if (state.settings.autoTranslate) queueAutomaticTranslation(message, text);
       return;
     }
@@ -817,6 +844,7 @@
   }
 
   function clearMessageDecoration(message) {
+    if (message.dataset.wstMessage) markOriginals(message);
     message.querySelectorAll(".wst-translation-row, .wst-message-action").forEach((node) => node.remove());
     delete message.dataset.wstMessage;
     state.scanned.delete(message);
@@ -1066,9 +1094,30 @@
         updateControls();
         if (state.chatRevision === revision && !saved) setComposerStatus(toolbar, "暂停状态保存失败 请重试", true);
       });
-      toolbar.append(language, action, chatToggle);
+      const modes = document.createElement("div");
+      modes.className = "wst-display-mode";
+      modes.setAttribute("role", "group");
+      modes.setAttribute("aria-label", "消息显示方式，适用于所有对话");
+      for (const dual of [true, false]) {
+        const button = document.createElement("button");
+        button.className = dual ? "wst-mode-dual" : "wst-mode-single";
+        button.type = "button";
+        button.textContent = dual ? "双译" : "直译";
+        button.title = dual ? "双译：同时显示原文和译文" : "直译：翻译成功后只显示译文";
+        button.setAttribute("aria-label", button.title);
+        button.addEventListener("click", () => selectDisplayMode(dual));
+        modes.appendChild(button);
+      }
+      const draftTools = document.createElement("div");
+      draftTools.className = "wst-draft-tools";
+      draftTools.append(language, action);
+      const readingTools = document.createElement("div");
+      readingTools.className = "wst-reading-tools";
+      readingTools.append(modes, chatToggle);
+      toolbar.append(draftTools, readingTools);
       footer.before(toolbar);
       state.toolbar = toolbar;
+      applyDisplaySettings();
     }
 
     if (!state.boundComposers.has(composer)) {
@@ -1105,10 +1154,36 @@
     updateControls();
   }
 
+  function showOriginal() {
+    if (state.pendingMode !== undefined) return state.pendingMode;
+    return typeof state.showOriginal === "boolean" ? state.showOriginal : state.settings?.showOriginal !== false;
+  }
+
+  async function selectDisplayMode(dual) {
+    if (!state.settings?.enabled || showOriginal() === dual) return;
+    const writing = state.pendingMode !== undefined;
+    state.pendingMode = dual;
+    applyDisplaySettings();
+    if (writing) return;
+    // Keep one write in flight and coalesce rapid clicks to the latest choice.
+    while (!state.contextInvalidated) {
+      const requested = state.pendingMode;
+      const saved = await safeStorageSet({ [SHOW_ORIGINAL_KEY]: requested });
+      if (requested !== state.pendingMode) continue;
+      state.pendingMode = undefined;
+      if (!saved) setComposerStatus(state.toolbar, "消息显示切换失败，请重试", true);
+      applyDisplaySettings();
+      return;
+    }
+  }
+
   function applyDisplaySettings() {
+    const dual = showOriginal();
     const root = document.documentElement.dataset;
     root.openchatTranslator = state.settings?.enabled ? "on" : "off";
-    root.wstHideOriginal = String(state.settings?.showOriginal === false);
+    root.wstHideOriginal = String(!dual);
+    state.toolbar?.querySelector(".wst-mode-dual").setAttribute("aria-pressed", String(dual));
+    state.toolbar?.querySelector(".wst-mode-single").setAttribute("aria-pressed", String(!dual));
   }
 
   async function loadSettings() {
@@ -1130,8 +1205,10 @@
   }
 
   async function loadChatPreferences() {
-    const stored = await safeStorageGet([MUTED_CHATS_KEY, REPLY_LANGUAGES_KEY]);
+    const stored = await safeStorageGet([MUTED_CHATS_KEY, REPLY_LANGUAGES_KEY, SHOW_ORIGINAL_KEY]);
     if (state.contextInvalidated) return;
+    state.showOriginal = stored[SHOW_ORIGINAL_KEY];
+    applyDisplaySettings();
     applyMutedChats(stored[MUTED_CHATS_KEY]);
     state.replyLanguages = readReplyLanguages(stored[REPLY_LANGUAGES_KEY]);
   }
@@ -1217,6 +1294,10 @@
 
   function onStorageChanged(changes, area) {
     if (state.contextInvalidated || area !== "local") return;
+    if (changes[SHOW_ORIGINAL_KEY]) {
+      state.showOriginal = changes[SHOW_ORIGINAL_KEY].newValue;
+      applyDisplaySettings();
+    }
     if (changes[MUTED_CHATS_KEY]) {
       applyMutedChats(changes[MUTED_CHATS_KEY].newValue);
     }
