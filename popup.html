@@ -80,7 +80,16 @@
           <p class="notice">API Key 仅保存在本浏览器。翻译时，待译文字会发送给所选服务商。</p>
           <label class="check-row"><input id="allowFallback" type="checkbox" aria-describedby="fallbackHelp"><span>允许备用翻译</span></label>
           <p class="field-help" id="fallbackHelp">引擎失败时可尝试 Google Translate 或 MyMemory。</p>
-          <button class="secondary-button" id="testProvider" type="button">测试当前引擎</button>
+          <div class="test-row">
+            <select id="testScenario" aria-label="试译场景">
+              <option value="chat">日常跟进</option>
+              <option value="quote">价格与运费</option>
+              <option value="shipping">发货与到货</option>
+              <option value="hold">暂停发货</option>
+              <option value="incoming">客户来信</option>
+            </select>
+            <button class="secondary-button" id="testProvider" type="button">测试当前引擎</button>
+          </div>
         </div>
       </details>
 
@@ -94,6 +103,7 @@
           <p class="field-help" id="watchHelp">校正「41 mm 模型」等用词。AI 还会参考表冠、机芯等术语。</p>
           <p class="field-help" id="aiQualityUnavailable">AI 引擎支持自定义术语、口吻和对话上下文。</p>
           <div id="aiQualityFields" hidden>
+            <p class="field-help" id="aiStyleHelp">AI 按语境用口语。英语默认美式，指定地区时跟随所选回复语言。</p>
             <label>自定义术语和口吻<textarea id="translationGuidance" rows="3" maxlength="800" aria-describedby="guidanceHelp" placeholder="表冠 = crown&#10;用礼貌、简洁的商务口吻"></textarea></label>
             <p class="field-help" id="guidanceHelp">每行一条，最多 800 字。翻译和测试时发给所选 AI。</p>
             <label class="check-row"><input id="useChatContext" type="checkbox" aria-describedby="contextHelp"><span>参考此前消息</span></label>

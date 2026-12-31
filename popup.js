@@ -237,15 +237,24 @@ async function save() {
 async function testProvider() {
   const button = $("testProvider");
   button.disabled = true;
+  $("testScenario").disabled = true;
   showStatus("正在试译示例…", false, true);
   try {
     const draft = readForm();
+    const scenario = $("testScenario").value;
     await ensureEndpointPermission(draft.engine, draft.apiSettings);
     const result = await send({
       type: "testProvider",
       provider: draft.engine,
       apiSettings: { [draft.engine]: draft.apiSettings[draft.engine] },
-      sample: { target: draft.targetLang, watchTerms: draft.watchTerms, translationGuidance: draft.translationGuidance },
+      sample: {
+        scenario,
+        target: draft.targetLang,
+        incomingTarget: draft.sourceLang,
+        autoDetectIncoming: draft.autoDetectIncoming,
+        watchTerms: draft.watchTerms,
+        translationGuidance: draft.translationGuidance,
+      },
     });
     if (!result.ok) throw new Error(result.error || "引擎测试失败");
     const timing = Number.isFinite(result.elapsedMs) ? `引擎耗时 ${(result.elapsedMs / 1000).toFixed(2)} 秒\n` : "";
@@ -254,6 +263,7 @@ async function testProvider() {
     showStatus(error.message || "引擎测试失败", true);
   } finally {
     button.disabled = false;
+    $("testScenario").disabled = false;
   }
 }
 
@@ -298,6 +308,11 @@ $("settings").addEventListener("toggle", ({ target }) => {
   if (target.open) target.scrollIntoView({ block: "start" });
 }, true);
 $("testProvider").addEventListener("click", testProvider);
+$("testScenario").addEventListener("change", () => {
+  clearTimeout(statusTimer);
+  $("status").textContent = "";
+  $("status").className = "status";
+});
 $("engine").addEventListener("change", () => {
   currentSettings.apiSettings = collectApiSettings();
   renderProviderConfig(currentSettings.apiSettings);

@@ -28,6 +28,7 @@ async function fixture(initial = {}, preview = {}, displayMode, responses = {}) 
   });
   const stored = { openchatSettings: structuredClone(initial), openchatShowOriginal: displayMode };
   const writes = [];
+  const messages = [];
   let storageListener;
   let rejectDisplayMode = false;
   function changeDisplayMode(newValue, area = "local") {
@@ -57,6 +58,7 @@ async function fixture(initial = {}, preview = {}, displayMode, responses = {}) 
       },
       runtime: {
         sendMessage(message, callback) {
+          messages.push(structuredClone(message));
           callback(responses[message.type] ?? (message.type === "testProvider" ? preview : { ok: true }));
         },
       },
@@ -65,7 +67,7 @@ async function fixture(initial = {}, preview = {}, displayMode, responses = {}) 
   });
   await vm.runInContext(source, context, { filename: "popup.js" });
   return {
-    elements, writes, saved: () => stored.openchatSettings, save: elements.save.listeners.click,
+    elements, writes, messages, saved: () => stored.openchatSettings, save: elements.save.listeners.click,
     changeDisplayMode,
     failDisplayModeWrites() { rejectDisplayMode = true; },
     chooseDisplayMode(showOriginal) {
@@ -163,7 +165,33 @@ test("preview reports service time without saving or changing the selected langu
   await elements.testProvider.listeners.click();
   assert.match(elements.status.textContent, /引擎耗时 1\.56 秒\n示例：请稍等\n译文：One moment, please\./);
   assert.equal(elements.testProvider.disabled, false);
+  assert.equal(elements.testScenario.disabled, false);
+  elements.testScenario.listeners.change();
+  assert.equal(elements.status.textContent, "");
   assert.deepEqual(saved(), {});
+});
+
+test("changing the preview scenario sends the current draft only when the user requests a test", async () => {
+  const initial = { sourceLang: "zh-CN", targetLang: "en" };
+  const { elements, messages, writes, saved, save } = await fixture(initial, { ok: true });
+  elements.sourceLang.value = "ja";
+  elements.targetLang.value = "en-GB";
+  elements.watchTerms.checked = true;
+  elements.translationGuidance.value = " 用口语 ";
+  elements.testScenario.value = "incoming";
+  await elements.testScenario.listeners.change?.();
+  assert.deepEqual(messages.filter(({ type }) => type === "testProvider"), []);
+
+  await elements.testProvider.listeners.click();
+  assert.deepEqual(messages.filter(({ type }) => type === "testProvider").map(({ sample }) => sample), [{
+    scenario: "incoming", target: "en-GB", incomingTarget: "ja", autoDetectIncoming: true, watchTerms: true, translationGuidance: "用口语",
+  }]);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(saved(), initial);
+
+  await save();
+  assert.equal(Object.hasOwn(saved(), "testScenario"), false);
+  assert.equal(Object.hasOwn(saved(), "scenario"), false);
 });
 
 test("AI controls follow the selected engine and preserve the settings across switches", async () => {

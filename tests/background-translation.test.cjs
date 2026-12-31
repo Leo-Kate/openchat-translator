@@ -102,6 +102,103 @@ test("sample preview uses only the selected engine, locale and unsaved terminolo
   assert.equal(unavailable.requests.length, 1);
 });
 
+test("preview routes each chosen scenario once, keeping the incoming speaker and masked price", async () => {
+  const page = fixture({ settings: { engine: "openai", apiSettings: { openai: { apiKey: "fake" } } },
+    respond: ({ init }) => completion(JSON.parse(init.body).messages[1].content.includes("ZXQREF0QXZ")
+      ? "ZXQREF0QXZ shipped." : "Translated") });
+  const preview = (scenario, incomingTarget = "zh-CN", target = "en") => page.send({
+    type: "testProvider", provider: "openai", sample: { scenario, incomingTarget, target },
+  });
+  const cases = [["chat", /不着急/], ["quote", /包邮/], ["shipping", /不能保证/], ["hold", /表冠/], ["incoming", /pass on/]];
+  for (const [scenario, phrase] of cases) {
+    const result = await preview(scenario);
+    assert.match(result.original, phrase);
+    const [system, user] = JSON.parse(page.requests.at(-1).init.body).messages;
+    if (scenario === "quote") {
+      assert.doesNotMatch(user.content, /280/);
+      assert.equal(result.translated, "$280 shipped.");
+    } else assert.equal(user.content, result.original);
+    if (scenario === "incoming") assert.match(system.content, /customer\) into Chinese Simplified; detect languages/);
+    else assert.match(system.content, /me\) into English; from Chinese Simplified/);
+  }
+  assert.equal((await preview("unknown")).ok, false);
+  assert.equal(page.requests.length, cases.length);
+  assert.match((await preview("incoming", "en-GB")).original, /表带/);
+  assert.match(JSON.parse(page.requests.at(-1).init.body).messages[0].content, /customer\) into English \(United Kingdom\); detect languages/);
+  assert.match((await preview("shipping", "en", "zh-CN")).original, /ship Friday/);
+  assert.equal((await page.send({ type: "cacheStats" })).size, 0);
+});
+
+test("AI receives amount types without exposing prices or labeling model numbers and sizes as money", async () => {
+  const page = fixture({ settings: { engine: "openai", allowFallback: false, apiSettings: { openai: { apiKey: "fake" } } },
+    respond: () => completion("ZXQREF0QXZ (ZXQREF1QXZ): ZXQREF2QXZ shipped, or ZXQREF3QXZ.") });
+  const item = { role: "me", text: "M126610LN 41 mm 这款 $280 包邮，或者 250 EUR。" };
+  const result = await page.translate([item]);
+  assert.equal(result.translations[0], "M126610LN (41 mm): $280 shipped, or 250 EUR.");
+  const [system, user] = JSON.parse(page.requests[0].init.body).messages;
+  assert.match(system.content, /monetary amounts, not product names: ZXQREF2QXZ, ZXQREF3QXZ/);
+  assert.doesNotMatch(system.content + user.content, /M126610LN|41 mm|280|250 EUR/);
+});
+
+test("short Chinese offers clarify the masked price without changing questions, exclusions, conditions or models", async () => {
+  const page = fixture({ settings: { engine: "relay", allowFallback: false, translationGuidance: "自然简洁",
+    apiSettings: { relay: { apiKey: "fake", baseUrl: "https://demo.example/v1", model: "test" } } },
+    respond: () => completion("ZXQREF0QXZ") });
+  for (const [text, expected] of [
+    ["这款 $280 包邮，再低真做不了。", "这款是 ZXQREF0QXZ，含运费。再低真做不了。"],
+    ["那一只€390包邮", "那一只是 ZXQREF0QXZ，含运费"],
+    ["这款 $280 不包邮", "这款 ZXQREF0QXZ 不包邮"],
+    ["这款 $280 包邮吗？", "这款 ZXQREF0QXZ 包邮吗？"],
+    ["这款 $280 包邮，能接受吗？", "这款 ZXQREF0QXZ 包邮，能接受吗？"],
+    ["这款 $280 包邮，除非地址偏远。", "这款 ZXQREF0QXZ 包邮，除非地址偏远。"],
+    ["这款 M126610LN 包邮。", "这款 ZXQREF0QXZ 包邮。"],
+  ]) {
+    assert.equal((await page.translate([{ role: "me", text }])).ok, true);
+    assert.equal(JSON.parse(JSON.parse(page.requests.at(-1).init.body).messages[1].content).message, expected);
+  }
+});
+
+test("incoming preview follows automatic detection or the chosen fixed source, even with MyMemory", async () => {
+  const detected = [];
+  const page = fixture({
+    detect: async text => {
+      detected.push(text);
+      return { languages: [{ language: "en", percentage: 99 }] };
+    },
+    respond: () => ({ responseStatus: 200, responseData: { translatedText: "译文" } }),
+  });
+  const preview = (target, autoDetectIncoming) => page.send({ type: "testProvider", provider: "mymemory",
+    sample: { scenario: "incoming", target, incomingTarget: "zh-CN", autoDetectIncoming } });
+  const automatic = await preview("es-MX", true);
+  assert.match(automatic.original, /pass on/);
+  assert.match((await preview("es-MX", false)).original, /correa/);
+  assert.equal((await preview("zh-CN", false)).ok, false);
+  assert.deepEqual(detected, [automatic.original]);
+  assert.deepEqual(page.requests.map(r => r.url.searchParams.get("langpair")), ["en|zh-CN", "es|zh-CN"]);
+});
+
+test("default English uses US chat style; regional choices and incoming slang stay separate", async () => {
+  const page = fixture({ settings: { engine: "openai", allowFallback: false, apiSettings: { openai: { apiKey: "fake" } } },
+    respond: () => completion("Translation") });
+  const styles = [
+    [undefined, /American texting/, /British spelling/], ["en-US", /American texting/, /British spelling/],
+    ["en-GB", /British spelling/, /American texting/], ["es-MX", /celular/, /móvil/],
+    ["es-ES", /móvil/, /celular/], ["es-419", /Latin American/, /móvil|celular/],
+    ["pt-BR", /frete/, /portes/], ["pt-PT", /portes/, /frete/],
+  ];
+  for (const [target, wanted, unwanted] of styles) {
+    await page.translate([{ text: "给我个地址就行", role: "me", target }]);
+    const prompt = JSON.parse(page.requests.at(-1).init.body).messages[0].content;
+    assert.match(prompt, wanted);
+    assert.doesNotMatch(prompt, unwanted);
+  }
+  await page.translate([{ text: "I'm good, thanks", target: "zh-CN", source: "en" }]);
+  const prompt = JSON.parse(page.requests.at(-1).init.body).messages[0].content;
+  assert.match(prompt, /decline an offer/);
+  assert.doesNotMatch(prompt, /American texting|British spelling/);
+  assert.equal(page.requests.length, styles.length + 1);
+});
+
 test("AI history masks references and public settings omit private guidance", async () => {
   const page = fixture({
     settings: { engine: "openai", useChatContext: true, translationGuidance: "private glossary",
@@ -490,11 +587,11 @@ test("DeepL keeps regional English and Portuguese targets and uses base source l
     settings: { engine: "deepl", apiSettings: { deepl: { apiKey: "fake-key" } } },
     respond: () => ({ translations: [{ text: "Translated" }] }),
   });
-  for (const [index, target] of ["en-US", "en-GB", "pt-BR", "pt-PT"].entries()) {
+  for (const [index, target] of ["en", "en-US", "en-GB", "pt-BR", "pt-PT"].entries()) {
     assert.equal((await page.translate([{ text: "Sample", source: "es-ES", target }])).providers?.[0], "deepl");
     const params = new URLSearchParams(page.requests[index].init.body);
     assert.equal(params.get("source_lang"), "ES");
-    assert.equal(params.get("target_lang"), target.toUpperCase());
+    assert.equal(params.get("target_lang"), target === "en" ? "EN-US" : target.toUpperCase());
   }
 });
 
@@ -731,6 +828,26 @@ test("old cache entries are ignored and translated again under v052", async () =
   assert.equal(Object.keys(persisted).length, 1);
   assert.match(Object.keys(persisted)[0], /^v052\|/);
   assert.equal(Object.hasOwn(persisted, staleKey), false);
+});
+
+test("style changes refresh only AI and generic DeepL English, preserving existing free translations", async () => {
+  const prev = {
+    'v052|["google",[null,null,null,true,null],"auto","zh-cn","Hello"]': "谷歌",
+    'v052|["mymemory",[null,null,null,true,null],"auto","zh-cn","Hello"]': "记忆",
+    'v052|["deepl",[null,"https://api-free.deepl.com/v2/translate",null,true,null],"zh-cn","en-gb","你好"]': "Hi",
+    'v052|["deepl",[null,"https://api-free.deepl.com/v2/translate",null,true,null],"zh-cn","en","你好"]': "Old English",
+    'v052|["openai",["https://api.openai.com/v1",null,"gpt-4o-mini",true,{"speaker":"me","watchTerms":false,"glossary":"","context":[]}],"zh-cn","en","你好"]': "Old style",
+  };
+  const page = fixture({ stored: { openchatTranslationCache: prev },
+    settings: { apiSettings: { openai: { apiKey: "fake" }, deepl: { apiKey: "fake" } } },
+    respond: ({ url }) => url.hostname.includes("deepl") ? { translations: [{ text: "US" }] } : completion("New style") });
+  const results = await page.translate([
+    ...["google", "mymemory"].map(engine => ({ engine, text: "Hello", source: "auto", target: "zh-CN" })),
+    { engine: "deepl", text: "你好", target: "en-GB" }, { engine: "deepl", text: "你好", target: "en" },
+    { engine: "openai", text: "你好", role: "me" },
+  ]);
+  assert.deepEqual([...results.translations], ["谷歌", "记忆", "Hi", "US", "New style"]);
+  assert.equal(page.requests.length, 2);
 });
 
 test("loaded and newly written v052 cache entries stay within both budgets", async () => {

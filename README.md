@@ -2,7 +2,7 @@
 
 一个独立的 Manifest V3 Chrome 扩展，为 WhatsApp Web 提供双向消息翻译。默认用免费服务把来信译成中文，也可以接入自己的 AI，按客户所在地区的习惯翻译回复。
 
-[下载 v0.5.5 安装包](https://github.com/Leo-Kate/openchat-translator/releases/download/v0.5.5/openchat-translator-v0.5.5.zip) · [安装步骤](#本地加载) · [项目仓库](https://github.com/Leo-Kate/openchat-translator)
+[下载 v0.5.6 安装包](https://github.com/Leo-Kate/openchat-translator/releases/download/v0.5.6/openchat-translator-v0.5.6.zip) · [安装步骤](#本地加载) · [项目仓库](https://github.com/Leo-Kate/openchat-translator)
 
 想直接读中文，在聊天输入框上方选 **直译**。需要核对报价或语气时，点 **双译** 就能对照原文。切换显示会立即保存，适用于同一浏览器配置里的所有对话，不会重新请求翻译。只想暂停一位联系人的来信翻译，点 **暂停自动翻译**。
 
@@ -38,9 +38,19 @@
 1. 在「翻译引擎」选择 AI 服务商或兼容中转站。在「对话行为」中保持「逐条识别来信语言」开启。回复时可为每个联系人选择美国或英国英语、西班牙／墨西哥／拉美西语、巴西或葡萄牙葡语。地区由你选择，不会根据一条消息推断客户国籍。
 2. 在「翻译质量」里按需启用「使用腕表术语」。常规引擎翻译成中文时，扩展可在本地把腕表型号语境中的「41 mm 模型」校正为「41 mm 款」。AI 引擎还会参考更多行业术语。例如腕表语境中的 `crown` 指表冠、`movement` 指机芯、`model` 通常指款式或型号。也可以在「自定义术语和口吻」中写下常用译法，每行一条，最多 800 字。
 3. 需要判断「这款」「另一只」等指代时，可开启「参考此前消息」。扩展只从当前对话附近挑选最多两条前文，不增加单独的翻译请求。无法核对消息所属对话时不附前文；草稿还要求能从聊天头独立确认对话 ID。
-4. 点击「测试当前引擎」，比较「先别发货，能再检查一下表冠吗？」的原文和译文，确认暂停要求、提问和专业词都保留，再保存。如果只想使用指定服务，关闭「允许备用翻译」。
+4. 在「翻译引擎」里选「日常跟进」「价格与运费」「发货与到货」「暂停发货」或「客户来信」，再点「测试当前引擎」。前四项按默认回复语言试译，选中文时使用英文例句。「客户来信」按「来信译为」和逐条识别设置试译。切换场景不会发请求，试译只用内置例句，不读取聊天、不保存表单。要让设置生效，请点「保存设置」。
 
-AI 翻译会按语种提示模型使用当地的表达，保持称呼和礼貌程度一致，保留原文的亲切程度、疑问、否定、条件和不确定性。例如，「先别发货」不能弱化成「发货前」，「预计发货」不能变成「保证到货」。Google 和 MyMemory 使用基础语种；DeepL 的英、葡目标区分地区，墨西哥西语按拉美西语处理。自定义术语、口吻和前文仅用于 AI 引擎。
+AI 的「英语」和「英语（美国）」默认使用美式聊天口吻，选「英语（英国）」则采用英式用词。模型会根据双方的熟悉程度处理口语、缩写和委婉拒绝，避免擅自加上称呼、客套话或承诺。口吻和翻译在同一次请求中处理。短句有歧义时，前文可能改变含义：例如 `I'm good, thanks` 回应推销时可以是「不用了，谢谢」，回答近况时则是「我挺好的，谢谢」。
+
+以下是本版用已配置的 AI 试译内置例句的结果。不同模型和语境下，实际措辞会有差异。
+
+| 原文 | 试译 |
+| --- | --- |
+| 没事，不着急。你想好了跟我说一声就行。 | No worries, take your time. Just let me know when you've decided. |
+| 这款 $280 包邮，再低真做不了。 | This one is $280, shipping included. I honestly can't go any lower. |
+| I'll pass on the extra strap, but I'm still down for the watch. | 额外的表带我就不要了，不过这块表我还是要的。 |
+
+Google 和 MyMemory 使用基础语种；DeepL 的英语默认美式，英、葡可区分地区，墨西哥西语按拉美西语处理。自定义术语、口吻和前文仅用于 AI 引擎。若只想使用指定服务，关闭「允许备用翻译」。
 
 ## 接口说明
 
@@ -78,6 +88,8 @@ API Key 仅写入 `chrome.storage.local`，不会提交到 Git，也不会注入
 
 In the Chinese settings panel, use **来信译为** for incoming translations and **默认回复语言** for replies. Click **保存设置** to save. Above the composer, choose a reply language, translate or restore a draft, or pause automatic translation for one chat. Select **双译** (original and translation) or **直译** (translation only) in the panel or the chat toolbar. This choice applies immediately to all chats in that browser profile without another translation request. The original stays visible if translation fails. Click × to reveal it again.
 
+With an AI provider, **英语** defaults to conversational US English. Choose **英语（英国）** for UK English. Under **翻译引擎**, pick a scenario and click **测试当前引擎** to preview a follow-up, price quote, delivery estimate, shipping hold or incoming message. Previews use built-in samples and the selected provider only.
+
 ## 隐私与服务边界
 
 自动翻译会把屏幕附近的来信正文发送到所选翻译服务；关闭后只在手动翻译时发起消息翻译。允许备用翻译时，主引擎失败后，当前正文也可能发送给 Google 或 MyMemory。
@@ -95,7 +107,7 @@ WhatsApp 是 WhatsApp LLC 的商标。本项目与 WhatsApp、Meta 或 Chrome We
 
 ## 开发状态
 
-当前版本为 `0.5.5`，无构建步骤、无运行依赖。自动翻译按实际空出的请求位置安排新旧消息。两条正在翻译、一条排队时再收到新消息，新消息可以在第一个请求完成后就开始翻译，原来排队的消息随后补上。已发出的请求仍需等待服务返回。
+当前版本为 `0.5.6`，无构建步骤、无运行依赖。自动翻译按实际空出的请求位置安排新旧消息。两条正在翻译、一条排队时再收到新消息，新消息可以在第一个请求完成后就开始翻译，原来排队的消息随后补上。已发出的请求仍需等待服务返回。
 
 怀疑翻译慢时，可先点击「测试当前引擎」。示例跳过本地翻译缓存和自动队列，计时包括联网和服务处理。若示例也慢，单靠调整消息队列无法消除这部分等待。
 
@@ -103,9 +115,9 @@ WhatsApp 是 WhatsApp LLC 的商标。本项目与 WhatsApp、Meta 或 Chrome We
 
 草稿翻译结果在写入前后核对对话、编辑内容和目标语言。中文输入法开始组字时会放弃未完成的草稿翻译。联系人标题已变、对话 ID 尚未更新时，不会沿用旧联系人的回复语言或通过快捷键自动发送。
 
-监听器忽略插件界面和输入框的变化，其他变化合并处理；空闲时只做扩展有效性检查。常规缓存上限为 500 条且最多 500,000 个字符（缓存键与译文合计）。新版按需重新生成旧版缓存，避免绕过新的翻译校验。
+监听器忽略插件界面和输入框的变化，其他变化合并处理；空闲时只做扩展有效性检查。常规缓存上限为 500 条且最多 500,000 个字符（缓存键与译文合计）。从 0.5.5 升级时，AI 和 DeepL 默认英语目标的新译文使用独立缓存键，其余引擎和地区沿用原有缓存。
 
-`node --test tests/*.test.cjs`：62 项验证通过，覆盖六种 AI 适配器、地区、术语和前文、试译、关键字段完整性、服务端拒绝或截断、回退、会话缓存、去重、限流、换 Key 后的旧结果隔离、弹窗配置兼容与快速切换。
+`node --test tests/*.test.cjs`：69 项验证通过，覆盖六种 AI 适配器、地区、术语和前文、试译、关键字段完整性、服务端拒绝或截断、回退、会话缓存、去重、限流、换 Key 后的旧结果隔离、弹窗配置兼容与快速切换。
 
 浏览器回归：用 Chrome 打开仓库中的 [tests/browser-performance.html](tests/browser-performance.html)，先选择 `content.css`，再选择 `content.js`。隔离 Chrome 中 78 项通过，覆盖编辑器延迟写入和拒绝替换、连点、恢复原文、原生弹层、同名联系人切换、前文隔离、备用草稿不自动发送、输入法、320px 暗色布局、后台标签页、消息优先级、气泡重建、链接保留、双译与直译同步、2 个并发和 32 条队列。开启前文功能并模拟挂载 1,000 条历史消息，初次展示及滚动后共发出 8 个翻译请求，移除历史后释放了全部 1,000 个观察目标。连续 20 次空闲检查未增加消息扫描。
 

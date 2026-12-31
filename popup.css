@@ -85,7 +85,10 @@ details[open] > summary::after { transform: rotate(225deg); }
 .check-row input { accent-color: var(--blue); flex: 0 0 auto; height: 15px; margin: 0; width: 15px; }
 .check-row + .field-help { margin-left: 23px; }
 label:not(.check-row) + .field-help { margin-top: 4px; }
-#aiQualityFields, #aiQualityUnavailable, #testProvider { margin-top: 10px; }
+#aiQualityFields, #aiQualityUnavailable { margin-top: 10px; }
+#aiStyleHelp { margin-bottom: 8px; }
+.test-row { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr) auto; margin-top: 10px; }
+.test-row select { margin-top: 0; }
 
 .appearance-grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 input[type=color] { cursor: pointer; padding: 4px; }
